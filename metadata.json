@@ -1,0 +1,6 @@
+{
+  "name": "CareerMatch AI — India",
+  "description": "AI-powered job discovery, compatibility scoring, and smart resume optimization SaaS platform for Indian students, freshers, and experienced professionals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

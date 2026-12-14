@@ -1,0 +1,432 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  CANDIDATE
+  GUEST
+}
+
+enum ApplicationStatus {
+  SAVED
+  INTERESTED
+  READY_TO_APPLY
+  APPLIED
+  SHORTLISTED
+  INTERVIEW_SCHEDULED
+  SELECTED
+  REJECTED
+  WITHDRAWN
+}
+
+model User {
+  id              String    @id @default(uuid()) @db.Uuid
+  email           String    @unique
+  passwordHash    String    @map("password_hash")
+  fullName        String    @map("full_name")
+  role            UserRole  @default(CANDIDATE)
+  isActive        Boolean   @default(true) @map("is_active")
+  aiConsentGiven  Boolean   @default(true) @map("ai_consent_given")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  candidateProfile CandidateProfile?
+  resumes          Resume[]
+  resumeVersions   ResumeVersion[]
+  candidateSkills  CandidateSkill[]
+  jobMatches       JobMatch[]
+  applications     Application[]
+  coverLetters     CoverLetter[]
+  searchPreference SearchPreference?
+  notifications    Notification[]
+  auditLogs        AuditLog[]
+  refreshTokens    RefreshToken[]
+  interviewPreps   InterviewPrep[]
+  aiUsageLogs      AiUsageLog[]
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  tokenHash String   @unique @map("token_hash")
+  expiresAt DateTime @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model CandidateProfile {
+  id                   String   @id @default(uuid()) @db.Uuid
+  userId               String   @unique @map("user_id") @db.Uuid
+  headline             String   @default("")
+  phone                String   @default("")
+  city                 String   @default("")
+  state                String   @default("")
+  currentRole          String   @default("") @map("current_role")
+  totalExperienceYears Float    @default(0) @map("total_experience_years")
+  highestEducation     String   @default("") @map("highest_education")
+  preferredRoles       Json     @default("[]") @map("preferred_roles")
+  preferredLocations   Json     @default("[]") @map("preferred_locations")
+  preferredWorkModes   Json     @default("[]") @map("preferred_work_modes")
+  expectedSalaryInrMin Int?     @map("expected_salary_inr_min")
+  expectedSalaryInrMax Int?     @map("expected_salary_inr_max")
+  careerGoal           String   @default("FRESHER") @map("career_goal")
+  linkedinUrl          String   @default("") @map("linkedin_url")
+  githubUrl            String   @default("") @map("github_url")
+  portfolioUrl         String   @default("") @map("portfolio_url")
+  completionPercent    Int      @default(0) @map("completion_percent")
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("candidate_profiles")
+}
+
+model Resume {
+  id                String   @id @default(uuid()) @db.Uuid
+  userId            String   @map("user_id") @db.Uuid
+  title             String
+  originalFileName  String   @map("original_file_name")
+  storedFilePath    String   @map("stored_file_path")
+  fileMimeType      String   @map("file_mime_type")
+  fileSizeBytes     Int      @map("file_size_bytes")
+  rawText           String   @map("raw_text")
+  parsedData        Json     @map("parsed_data")
+  aiAnalysis        Json?    @map("ai_analysis")
+  isPrimary         Boolean  @default(false) @map("is_primary")
+  completionPercent Int      @default(0) @map("completion_percent")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  user          User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  versions      ResumeVersion[]
+  jobMatches    JobMatch[]
+  coverLetters  CoverLetter[]
+
+  @@index([userId])
+  @@map("resumes")
+}
+
+model ResumeVersion {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  resumeId       String   @map("resume_id") @db.Uuid
+  jobId          String?  @map("job_id") @db.Uuid
+  jobTitle       String   @map("job_title")
+  companyName    String   @map("company_name")
+  versionName    String   @map("version_name")
+  customizedData Json     @map("customized_data")
+  diffSummary    Json     @map("diff_summary")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resume       Resume        @relation(fields: [resumeId], references: [id], onDelete: Cascade)
+  job          Job?          @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  applications Application[]
+  coverLetters CoverLetter[]
+
+  @@index([userId])
+  @@index([resumeId])
+  @@map("resume_versions")
+}
+
+model Skill {
+  id             String           @id @default(uuid()) @db.Uuid
+  name           String           @unique
+  normalizedName String           @unique @map("normalized_name")
+  category       String           @default("TECHNICAL")
+  createdAt      DateTime         @default(now()) @map("created_at")
+
+  candidateSkills CandidateSkill[]
+  jobSkills       JobSkill[]
+
+  @@map("skills")
+}
+
+model CandidateSkill {
+  id               String   @id @default(uuid()) @db.Uuid
+  userId           String   @map("user_id") @db.Uuid
+  skillId          String   @map("skill_id") @db.Uuid
+  proficiencyLevel String   @default("INTERMEDIATE") @map("proficiency_level")
+  verifiedFrom     String   @default("RESUME") @map("verified_from")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  skill Skill @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, skillId])
+  @@map("candidate_skills")
+}
+
+model JobSource {
+  id                 String   @id @default(uuid()) @db.Uuid
+  name               String   @unique
+  connectorType      String   @map("connector_type")
+  baseUrl            String   @map("base_url")
+  isEnabled          Boolean  @default(true) @map("is_enabled")
+  scheduleCron       String   @default("0 */6 * * *") @map("schedule_cron")
+  requiresApiKey     Boolean  @default(false) @map("requires_api_key")
+  lastRunAt          DateTime? @map("last_run_at")
+  lastStatus         String?  @map("last_status")
+  totalJobsCollected Int      @default(0) @map("total_jobs_collected")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  jobs          Job[]
+  jobSearchRuns JobSearchRun[]
+
+  @@map("job_sources")
+}
+
+model Job {
+  id                   String    @id @default(uuid()) @db.Uuid
+  sourceId             String    @map("source_id") @db.Uuid
+  sourceName           String    @map("source_name")
+  externalJobId        String    @map("external_job_id")
+  dedupHash            String    @unique @map("dedup_hash")
+  title                String
+  company              String
+  description          String
+  requiredSkills       Json      @default("[]") @map("required_skills")
+  preferredSkills      Json      @default("[]") @map("preferred_skills")
+  experienceMinYears   Float     @default(0) @map("experience_min_years")
+  experienceMaxYears   Float?    @map("experience_max_years")
+  experienceLevel      String    @default("EXPERIENCED") @map("experience_level")
+  educationRequirement String    @default("") @map("education_requirement")
+  salaryMinInr         Int?      @map("salary_min_inr")
+  salaryMaxInr         Int?      @map("salary_max_inr")
+  salaryDisplay        String    @default("Not disclosed") @map("salary_display")
+  city                 String    @default("Remote")
+  state                String    @default("India")
+  country              String    @default("India")
+  locationDisplay      String    @map("location_display")
+  employmentType       String    @default("FULL_TIME") @map("employment_type")
+  workMode             String    @default("ONSITE") @map("work_mode")
+  sector               String    @default("PRIVATE")
+  category             String    @default("IT")
+  postedAt             DateTime  @default(now()) @map("posted_at")
+  applicationDeadline  DateTime? @map("application_deadline")
+  originalUrl          String    @map("original_url")
+  isActive             Boolean   @default(true) @map("is_active")
+  lastVerifiedAt       DateTime  @default(now()) @map("last_verified_at")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  source         JobSource       @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  jobSkills      JobSkill[]
+  jobMatches     JobMatch[]
+  applications   Application[]
+  resumeVersions ResumeVersion[]
+  coverLetters   CoverLetter[]
+  interviewPreps InterviewPrep[]
+
+  @@unique([sourceId, externalJobId])
+  @@index([isActive, postedAt])
+  @@index([state, category, sector])
+  @@map("jobs")
+}
+
+model JobSkill {
+  id         String  @id @default(uuid()) @db.Uuid
+  jobId      String  @map("job_id") @db.Uuid
+  skillId    String  @map("skill_id") @db.Uuid
+  isRequired Boolean @default(true) @map("is_required")
+
+  job   Job   @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  skill Skill @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, skillId])
+  @@map("job_skills")
+}
+
+model JobMatch {
+  id                      String   @id @default(uuid()) @db.Uuid
+  userId                  String   @map("user_id") @db.Uuid
+  jobId                   String   @map("job_id") @db.Uuid
+  resumeId                String   @map("resume_id") @db.Uuid
+  overallScore            Int      @map("overall_score")
+  skillsScore             Int      @map("skills_score")
+  experienceScore         Int      @map("experience_score")
+  roleScore               Int      @map("role_score")
+  educationScore          Int      @map("education_score")
+  locationScore           Int      @map("location_score")
+  salaryScore             Int      @map("salary_score")
+  matchingSkills          Json     @default("[]") @map("matching_skills")
+  missingSkills           Json     @default("[]") @map("missing_skills")
+  unverifiedSkills        Json     @default("[]") @map("unverified_skills")
+  experienceCompatibility String   @map("experience_compatibility")
+  educationCompatibility  String   @map("education_compatibility")
+  locationCompatibility   String   @map("location_compatibility")
+  aiRecommendation        String   @map("ai_recommendation")
+  calculatedAt            DateTime @default(now()) @map("calculated_at")
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  job    Job    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  resume Resume @relation(fields: [resumeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, jobId, resumeId])
+  @@index([userId, overallScore])
+  @@map("job_matches")
+}
+
+model Application {
+  id              String            @id @default(uuid()) @db.Uuid
+  userId          String            @map("user_id") @db.Uuid
+  jobId           String            @map("job_id") @db.Uuid
+  status          ApplicationStatus @default(SAVED)
+  notes           String            @default("")
+  appliedAt       DateTime?         @map("applied_at")
+  interviewAt     DateTime?         @map("interview_at")
+  resumeVersionId String?           @map("resume_version_id") @db.Uuid
+  coverLetterId   String?           @map("cover_letter_id") @db.Uuid
+  createdAt       DateTime          @default(now()) @map("created_at")
+  updatedAt       DateTime          @updatedAt @map("updated_at")
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  job           Job            @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  resumeVersion ResumeVersion? @relation(fields: [resumeVersionId], references: [id], onDelete: SetNull)
+  coverLetter   CoverLetter?   @relation(fields: [coverLetterId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, jobId])
+  @@index([userId, status])
+  @@map("applications")
+}
+
+model CoverLetter {
+  id              String   @id @default(uuid()) @db.Uuid
+  userId          String   @map("user_id") @db.Uuid
+  jobId           String?  @map("job_id") @db.Uuid
+  resumeId        String   @map("resume_id") @db.Uuid
+  resumeVersionId String?  @map("resume_version_id") @db.Uuid
+  companyName     String   @map("company_name")
+  jobTitle        String   @map("job_title")
+  tone            String   @default("PROFESSIONAL")
+  content         String
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  job           Job?           @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  resume        Resume         @relation(fields: [resumeId], references: [id], onDelete: Cascade)
+  resumeVersion ResumeVersion? @relation(fields: [resumeVersionId], references: [id], onDelete: SetNull)
+  applications  Application[]
+
+  @@index([userId])
+  @@map("cover_letters")
+}
+
+model SearchPreference {
+  id                 String   @id @default(uuid()) @db.Uuid
+  userId             String   @unique @map("user_id") @db.Uuid
+  targetRoles        Json     @default("[]") @map("target_roles")
+  preferredStates    Json     @default("[]") @map("preferred_states")
+  preferredCities    Json     @default("[]") @map("preferred_cities")
+  workModes          Json     @default("[]") @map("work_modes")
+  sectors            Json     @default("[]")
+  categories         Json     @default("[]")
+  experienceLevels   Json     @default("[]") @map("experience_levels")
+  notifyFrequency    String   @default("DAILY") @map("notify_frequency")
+  emailNotifications Boolean  @default(true) @map("email_notifications")
+  minMatchAlertScore Int      @default(70) @map("min_match_alert_score")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("search_preferences")
+}
+
+model JobSearchRun {
+  id             String    @id @default(uuid()) @db.Uuid
+  sourceId       String    @map("source_id") @db.Uuid
+  status         String
+  jobsFetched    Int       @default(0) @map("jobs_fetched")
+  jobsInserted   Int       @default(0) @map("jobs_inserted")
+  jobsDuplicates Int       @default(0) @map("jobs_duplicates")
+  errorMessage   String?   @map("error_message")
+  startedAt      DateTime  @default(now()) @map("started_at")
+  completedAt    DateTime? @map("completed_at")
+
+  source JobSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@index([sourceId, startedAt])
+  @@map("job_search_runs")
+}
+
+model Notification {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  type      String
+  title     String
+  message   String
+  linkView  String?  @map("link_view")
+  isRead    Boolean  @default(false) @map("is_read")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@map("notifications")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String?  @map("user_id") @db.Uuid
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id")
+  details    Json     @default("{}")
+  ipAddress  String?  @map("ip_address")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+model InterviewPrep {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  jobId     String   @map("job_id") @db.Uuid
+  questions Json
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  job  Job  @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("interview_preps")
+}
+
+model AiUsageLog {
+  id               String   @id @default(uuid()) @db.Uuid
+  userId           String?  @map("user_id") @db.Uuid
+  provider         String
+  model            String
+  operation        String
+  promptTokens     Int      @default(0) @map("prompt_tokens")
+  completionTokens Int      @default(0) @map("completion_tokens")
+  estimatedCostUsd Float    @default(0) @map("estimated_cost_usd")
+  status           String
+  errorMessage     String?  @map("error_message")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@map("ai_usage_logs")
+}
