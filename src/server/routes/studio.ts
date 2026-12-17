@@ -3,7 +3,7 @@ import express from 'express';
 import { z } from 'zod';
 import { getDb, parseJsonSafe, toBool } from '../db/database.ts';
 import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
-import { customizeResumeForJob, generateCoverLetterAI } from '../services/aiService.ts';
+import { AiConfigError, customizeResumeForJob, generateCoverLetterAI } from '../services/aiService.ts';
 import {
   generateCoverLetterDocxBuffer,
   generateCoverLetterPdfBuffer,
@@ -196,6 +196,11 @@ router.post('/customize', requireAuth, async (req: AuthRequest, res) => {
       },
     });
   } catch (error) {
+    if (error instanceof AiConfigError) {
+      console.warn('[Studio] customize skipped:', error.message);
+      res.status(503).json({ error: error.message });
+      return;
+    }
     console.error('[Studio] customize error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Resume optimization failed' });
   }
@@ -387,6 +392,11 @@ router.post('/cover-letters/generate', requireAuth, async (req: AuthRequest, res
       },
     });
   } catch (error) {
+    if (error instanceof AiConfigError) {
+      console.warn('[Studio] cover letter generate skipped:', error.message);
+      res.status(503).json({ error: error.message });
+      return;
+    }
     console.error('[Studio] cover letter generate error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to generate cover letter' });
   }

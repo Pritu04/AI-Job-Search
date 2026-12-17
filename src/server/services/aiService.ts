@@ -13,11 +13,19 @@ import type {
 
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 
+export class AiConfigError extends Error {
+  statusCode = 503;
+  constructor(message: string) {
+    super(message);
+    this.name = 'AiConfigError';
+  }
+}
+
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets or .env.',
+    throw new AiConfigError(
+      'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets.',
     );
   }
   return new GoogleGenAI({

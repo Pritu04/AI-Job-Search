@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import { getDb, parseJsonSafe, toBool } from '../db/database.ts';
 import { optionalAuth, requireAuth, type AuthRequest } from '../middleware/auth.ts';
-import { analyzeJobMatchWithAI, discoverJobsAcrossPortalsAI } from '../services/aiService.ts';
+import { AiConfigError, analyzeJobMatchWithAI, discoverJobsAcrossPortalsAI } from '../services/aiService.ts';
 import {
   classifyJobMetadata,
   extractSkillsFromText,
@@ -732,6 +732,11 @@ router.post('/:id/match', requireAuth, async (req: AuthRequest, res) => {
       },
     });
   } catch (error) {
+    if (error instanceof AiConfigError) {
+      console.warn('[Jobs] match skipped:', error.message);
+      res.status(503).json({ error: error.message });
+      return;
+    }
     console.error('[Jobs] match error:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to score job match' });
   }
@@ -811,6 +816,11 @@ router.post('/matches/refresh-batch', requireAuth, async (req: AuthRequest, res)
 
     res.json({ count: computed.length, matches: computed });
   } catch (error) {
+    if (error instanceof AiConfigError) {
+      console.warn('[Jobs] batch match skipped:', error.message);
+      res.status(503).json({ error: error.message });
+      return;
+    }
     console.error('[Jobs] batch match error:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Batch matching failed' });
   }

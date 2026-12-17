@@ -5,7 +5,7 @@ import multer from 'multer';
 import { z } from 'zod';
 import { getDb, parseJsonSafe, toBool } from '../db/database.ts';
 import { recordAuditLog, requireAuth, type AuthRequest } from '../middleware/auth.ts';
-import { extractAndAnalyzeResume, makeResumeAtsFriendlyAI } from '../services/aiService.ts';
+import { AiConfigError, extractAndAnalyzeResume, makeResumeAtsFriendlyAI } from '../services/aiService.ts';
 import {
   extractTextFromResumeBuffer,
   getCanonicalResumeMimeType,
@@ -114,10 +114,9 @@ router.post('/upload', requireAuth, handleResumeMultipart, async (req: AuthReque
 
     const userId = req.authUser!.id;
     const rawText = await extractTextFromResumeBuffer(req.file.buffer, fileType, userId);
+    const { parsedData, aiAnalysis } = await extractAndAnalyzeResume(rawText, userId);
     const storedFileName = await saveOriginalResumeFile(req.file.buffer, fileType);
     const canonicalMimeType = getCanonicalResumeMimeType(fileType);
-
-    const { parsedData, aiAnalysis } = await extractAndAnalyzeResume(rawText, userId);
 
     const db = getDb();
     const existingCountRow = await db.queryOne<{ count: number | string }>(
@@ -194,6 +193,11 @@ router.post('/upload', requireAuth, handleResumeMultipart, async (req: AuthReque
       res.status(400).json({ error: error.message });
       return;
     }
+    if (error instanceof AiConfigError) {
+      console.warn('[Resumes] upload skipped:', error.message);
+      res.status(503).json({ error: error.message });
+      return;
+    }
     console.error('[Resumes] upload error:', error);
     const msg = error instanceof Error ? error.message : 'Failed to process resume upload';
     res.status(500).json({ error: msg });
@@ -216,8 +220,8 @@ router.post('/from-text', requireAuth, async (req: AuthRequest, res) => {
     const userId = req.authUser!.id;
     const rawText = parsed.data.rawText;
     const buf = Buffer.from(rawText, 'utf8');
-    const storedFileName = await saveOriginalResumeFile(buf, 'txt');
     const { parsedData, aiAnalysis } = await extractAndAnalyzeResume(rawText, userId);
+    const storedFileName = await saveOriginalResumeFile(buf, 'txt');
 
     const db = getDb();
     const existingCountRow = await db.queryOne<{ count: number | string }>(
@@ -288,6 +292,11 @@ router.post('/from-text', requireAuth, async (req: AuthRequest, res) => {
     const saved = await db.queryOne<Record<string, unknown>>('SELECT * FROM resumes WHERE id = $1', [resumeId]);
     res.status(201).json({ resume: mapResumeRow(saved!) });
   } catch (error) {
+    if (error instanceof AiConfigError) {
+      console.warn('[Resumes] from-text skipped:', error.message);
+      res.status(503).json({ error: error.message });
+      return;
+    }
     console.error('[Resumes] from-text error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to analyze pasted resume' });
   }
@@ -372,6 +381,11 @@ router.post('/:id/analyze', requireAuth, async (req: AuthRequest, res) => {
     ]);
     res.json({ aiAnalysis });
   } catch (error) {
+    if (error instanceof AiConfigError) {
+      console.warn('[Resumes] analyze skipped:', error.message);
+      res.status(503).json({ error: error.message });
+      return;
+    }
     console.error('[Resumes] analyze error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'AI analysis failed' });
   }
@@ -429,6 +443,11 @@ router.post('/:id/make-ats-friendly', requireAuth, async (req: AuthRequest, res)
       diffSummary: upgraded.diffSummary,
     });
   } catch (error) {
+    if (error instanceof AiConfigError) {
+      console.warn('[Resumes] make-ats-friendly skipped:', error.message);
+      res.status(503).json({ error: error.message });
+      return;
+    }
     console.error('[Resumes] make-ats-friendly error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to optimize resume for ATS' });
   }
