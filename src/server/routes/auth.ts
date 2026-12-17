@@ -49,6 +49,7 @@ const bootstrapAdminSchema = z.object({
 });
 
 async function issueSession(
+  req: express.Request,
   res: express.Response,
   user: { id: string; email: string; fullName: string; role: UserRole },
 ) {
@@ -67,7 +68,7 @@ async function issueSession(
      VALUES ($1, $2, $3, $4, $5)`,
     [crypto.randomUUID(), user.id, hashToken(refreshToken), expiresAt, new Date().toISOString()],
   );
-  setRefreshCookie(res, refreshToken);
+  setRefreshCookie(res, refreshToken, req);
   return accessToken;
 }
 
@@ -137,7 +138,7 @@ router.post('/bootstrap-admin', async (req, res) => {
       ],
     );
 
-    const accessToken = await issueSession(res, {
+    const accessToken = await issueSession(req, res, {
       id: userId,
       email: parsed.data.email,
       fullName: parsed.data.fullName,
@@ -223,7 +224,7 @@ router.post('/register', async (req, res) => {
       ],
     );
 
-    const accessToken = await issueSession(res, {
+    const accessToken = await issueSession(req, res, {
       id: userId,
       email: parsed.data.email,
       fullName: parsed.data.fullName,
@@ -280,7 +281,7 @@ router.post('/login', async (req, res) => {
       return;
     }
 
-    const accessToken = await issueSession(res, {
+    const accessToken = await issueSession(req, res, {
       id: user.id,
       email: user.email,
       fullName: user.full_name,
@@ -325,7 +326,7 @@ router.post('/refresh', async (req, res) => {
     }>('SELECT * FROM refresh_tokens WHERE token_hash = $1', [hashToken(rawCookie)]);
 
     if (!tokenRow || tokenRow.revoked_at || new Date(tokenRow.expires_at) < new Date()) {
-      clearRefreshCookie(res);
+      clearRefreshCookie(res, req);
       res.status(401).json({ error: 'Refresh token expired or revoked' });
       return;
     }
@@ -341,7 +342,7 @@ router.post('/refresh', async (req, res) => {
     }>('SELECT * FROM users WHERE id = $1', [decoded.sub]);
 
     if (!user || !toBool(user.is_active)) {
-      clearRefreshCookie(res);
+      clearRefreshCookie(res, req);
       res.status(401).json({ error: 'User account unavailable' });
       return;
     }
@@ -352,7 +353,7 @@ router.post('/refresh', async (req, res) => {
       tokenRow.id,
     ]);
 
-    const accessToken = await issueSession(res, {
+    const accessToken = await issueSession(req, res, {
       id: user.id,
       email: user.email,
       fullName: user.full_name,
@@ -372,7 +373,7 @@ router.post('/refresh', async (req, res) => {
       },
     });
   } catch {
-    clearRefreshCookie(res);
+    clearRefreshCookie(res, req);
     res.status(401).json({ error: 'Invalid refresh session' });
   }
 });
@@ -387,10 +388,10 @@ router.post('/logout', async (req, res) => {
         hashToken(rawCookie),
       ]);
     }
-    clearRefreshCookie(res);
+    clearRefreshCookie(res, req);
     res.json({ ok: true });
   } catch {
-    clearRefreshCookie(res);
+    clearRefreshCookie(res, req);
     res.json({ ok: true });
   }
 });
@@ -431,7 +432,7 @@ router.delete('/account', requireAuth, async (req: AuthRequest, res) => {
     const db = getDb();
     await recordAuditLog(userId, 'USER_DELETE_ACCOUNT', 'user', userId, {}, req.ip);
     await db.execute('DELETE FROM users WHERE id = $1', [userId]);
-    clearRefreshCookie(res);
+    clearRefreshCookie(res, req);
     res.json({ ok: true });
   } catch (error) {
     console.error('[Auth] delete account error:', error);

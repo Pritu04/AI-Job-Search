@@ -69,10 +69,19 @@ export function verifyRefreshToken(token: string): JwtPayload {
   return jwt.verify(token, getRefreshSecret()) as JwtPayload;
 }
 
-export function setRefreshCookie(res: Response, refreshToken: string): void {
-  const isHttps =
+function isHttpsRequest(req?: Request): boolean {
+  const forwardedProto = req?.headers['x-forwarded-proto'];
+  const protoStr = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+  return (
+    Boolean(req?.secure) ||
+    Boolean(protoStr?.includes('https')) ||
     process.env.NODE_ENV === 'production' ||
-    Boolean(process.env.APP_URL?.startsWith('https://'));
+    Boolean(process.env.APP_URL?.startsWith('https://'))
+  );
+}
+
+export function setRefreshCookie(res: Response, refreshToken: string, req?: Request): void {
+  const isHttps = isHttpsRequest(req);
   res.cookie(REFRESH_COOKIE_NAME, refreshToken, {
     httpOnly: true,
     secure: isHttps,
@@ -83,10 +92,8 @@ export function setRefreshCookie(res: Response, refreshToken: string): void {
   });
 }
 
-export function clearRefreshCookie(res: Response): void {
-  const isHttps =
-    process.env.NODE_ENV === 'production' ||
-    Boolean(process.env.APP_URL?.startsWith('https://'));
+export function clearRefreshCookie(res: Response, req?: Request): void {
+  const isHttps = isHttpsRequest(req);
   res.clearCookie(REFRESH_COOKIE_NAME, {
     httpOnly: true,
     secure: isHttps,

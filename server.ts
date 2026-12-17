@@ -28,6 +28,7 @@ async function bootstrapServer() {
     helmet({
       contentSecurityPolicy: false,
       crossOriginEmbedderPolicy: false,
+      crossOriginResourcePolicy: false,
       frameguard: false,
     }),
   );
@@ -83,7 +84,7 @@ async function bootstrapServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        ws: { server: httpServer },
+        ...(process.env.DISABLE_HMR !== 'true' ? { ws: { server: httpServer } } : {}),
       },
       appType: 'spa',
     });
