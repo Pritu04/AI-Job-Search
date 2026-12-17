@@ -13,13 +13,13 @@ import { apiFetch } from '../lib/api';
 import type { JobWithMatch, PortalSearchSummary } from '../shared/types';
 
 const PORTAL_OPTIONS = [
-  'LinkedIn',
   'Naukri.com',
+  'LinkedIn',
   'Indeed India',
-  'Internshala',
   'Foundit',
   'Wellfound',
   'NCS',
+  'Internshala',
 ];
 
 interface JobsAndMatchViewProps {
@@ -59,11 +59,8 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
   const [scoringJobId, setScoringJobId] = useState<string | null>(null);
 
   const [selectedPortals, setSelectedPortals] = useState<string[]>([
-    'LinkedIn',
     'Naukri.com',
-    'Indeed India',
-    'Internshala',
-    'Foundit',
+    'LinkedIn',
   ]);
   const [portalRole, setPortalRole] = useState('');
   const [portalCity, setPortalCity] = useState('');
@@ -75,25 +72,51 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
   const [sectorFilter, setSectorFilter] = useState('ALL');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
   const [expFilter, setExpFilter] = useState('ALL');
+  const [matchResumeOnly, setMatchResumeOnly] = useState(true);
+  const [resumeSkillsSummary, setResumeSkillsSummary] = useState<{
+    hasResume: boolean;
+    technicalSkills: string[];
+    suggestedRoles: string[];
+  } | null>(null);
 
   const [selectedJob, setSelectedJob] = useState<JobWithMatch | null>(null);
 
-  const loadJobs = async () => {
+  const loadJobs = async (overrideQuery?: string, overrideForResume?: boolean) => {
     setLoading(true);
     try {
+      const effectiveQuery = overrideQuery !== undefined ? overrideQuery : query;
+      const effectiveForResume =
+        overrideForResume !== undefined ? overrideForResume : matchResumeOnly;
+
       const params = new URLSearchParams();
-      if (query.trim()) params.set('q', query.trim());
+      if (effectiveQuery.trim()) params.set('q', effectiveQuery.trim());
       if (stateFilter !== 'ALL') params.set('state', stateFilter);
       if (workModeFilter !== 'ALL') params.set('workMode', workModeFilter);
       if (sectorFilter !== 'ALL') params.set('sector', sectorFilter);
       if (categoryFilter !== 'ALL') params.set('category', categoryFilter);
       if (expFilter !== 'ALL') params.set('experienceLevel', expFilter);
+      if (mode !== 'saved' && effectiveForResume) {
+        params.set('forResume', '1');
+      }
+      if (mode === 'matches' || effectiveForResume) {
+        params.set('sort', 'match');
+      }
 
-      const res = await apiFetch<{ jobs: JobWithMatch[] }>(`/api/jobs?${params.toString()}`);
+      const res = await apiFetch<{
+        jobs: JobWithMatch[];
+        resumeSkillsSummary?: {
+          hasResume: boolean;
+          technicalSkills: string[];
+          suggestedRoles: string[];
+        };
+      }>(`/api/jobs?${params.toString()}`);
+
+      if (res.resumeSkillsSummary) {
+        setResumeSkillsSummary(res.resumeSkillsSummary);
+      }
+
       let list = res.jobs;
-      if (mode === 'matches') {
-        list = [...list].sort((a, b) => (b.match?.overallScore ?? -1) - (a.match?.overallScore ?? -1));
-      } else if (mode === 'saved') {
+      if (mode === 'saved') {
         list = list.filter((j) => j.isSaved);
       }
       setJobs(list);
@@ -106,7 +129,7 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
 
   useEffect(() => {
     loadJobs();
-  }, [mode, stateFilter, workModeFilter, sectorFilter, categoryFilter, expFilter]);
+  }, [mode, stateFilter, workModeFilter, sectorFilter, categoryFilter, expFilter, matchResumeOnly]);
 
   const handleCollectJobs = async () => {
     setCollecting(true);
@@ -147,7 +170,11 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
         'success',
         `Found ${res.discoveredJobs.length} matching jobs across ${res.portalsQueried.join(', ')}`,
       );
-      await loadJobs();
+      if (!matchResumeOnly) {
+        setMatchResumeOnly(true);
+      } else {
+        await loadJobs(undefined, true);
+      }
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Portal discovery failed');
     } finally {
@@ -225,7 +252,7 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
           <p className="text-sm text-slate-600">
             {mode === 'matches'
               ? 'Weighted compatibility: 40% Skills · 20% Experience · 15% Role · 10% Education · 10% Location · 5% Salary'
-              : 'Discover resume-matched jobs across LinkedIn, Naukri, Indeed, Internshala, Foundit, NCS & remote feeds.'}
+              : 'Real, verified openings fetched directly from Naukri.com and LinkedIn matching your resume & technical skills.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -236,7 +263,7 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${collecting ? 'animate-spin' : ''}`} />
-            {collecting ? 'Syncing Feeds...' : 'Sync Remote Feeds'}
+            {collecting ? 'Syncing Portals...' : 'Sync Naukri & LinkedIn'}
           </button>
           <button
             type="button"
@@ -250,7 +277,7 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
         </div>
       </div>
 
-      {/* AI Resume-Matched Multi-Portal Search (LinkedIn, Naukri, Indeed, Internshala, Foundit, NCS) */}
+      {/* Live Job Portal Finder (Mostly Naukri.com & LinkedIn) */}
       {mode !== 'saved' && (
         <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-5">
           <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
@@ -258,11 +285,11 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
               <div className="flex items-center gap-2">
                 <Globe className="h-4 w-4 text-indigo-700" />
                 <h3 className="font-display text-sm font-bold text-slate-900">
-                  AI Portal Job Finder (Based on Your Uploaded Resume)
+                  Live Job Portal Finder (Naukri.com &amp; LinkedIn)
                 </h3>
               </div>
               <p className="mt-1 text-xs text-slate-600">
-                Scans LinkedIn, Naukri.com, Indeed India, Internshala, Foundit, Wellfound &amp; NCS using your resume skills and suggests live openings with compatibility scores.
+                Fetches real, live job openings mostly from Naukri.com and LinkedIn matching your resume skills with direct apply links.
               </p>
             </div>
             <button
@@ -275,6 +302,33 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
               {discoveringPortals ? 'Searching Portals...' : 'Find Jobs From My Resume'}
             </button>
           </div>
+
+          {resumeSkillsSummary && resumeSkillsSummary.technicalSkills.length > 0 && (
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-semibold text-slate-700">
+                Detected Technical Skills:
+              </span>
+              {resumeSkillsSummary.technicalSkills.slice(0, 12).map((skill) => (
+                <button
+                  key={skill}
+                  type="button"
+                  onClick={() => {
+                    const nextQ = query.trim().toLowerCase() === skill.toLowerCase() ? '' : skill;
+                    setQuery(nextQ);
+                    loadJobs(nextQ);
+                  }}
+                  title={`Filter jobs by ${skill}`}
+                  className={`rounded-md border px-2 py-0.5 text-xs font-medium transition-colors cursor-pointer ${
+                    query.trim().toLowerCase() === skill.toLowerCase()
+                      ? 'border-indigo-600 bg-indigo-600 text-white'
+                      : 'border-indigo-200 bg-white text-indigo-800 hover:border-indigo-400'
+                  }`}
+                >
+                  {skill}
+                </button>
+              ))}
+            </div>
+          )}
 
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-12">
             <input
@@ -366,74 +420,100 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
             e.preventDefault();
             loadJobs();
           }}
-          className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-12"
+          className="space-y-3 rounded-xl border border-slate-200 bg-white p-4"
         >
-          <div className="relative md:col-span-4">
-            <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Role, skill, company (Java, Python, Data Analyst...)"
-              className="w-full rounded-lg border border-slate-300 py-2 pr-3 pl-9 text-sm"
-            />
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
+            <div className="relative md:col-span-4">
+              <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Role, skill, company (Java, Python, Data Analyst...)"
+                className="w-full rounded-lg border border-slate-300 py-2 pr-3 pl-9 text-sm"
+              />
+            </div>
+            <select
+              value={stateFilter}
+              onChange={(e) => setStateFilter(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-2"
+            >
+              {INDIAN_STATES.map((s) => (
+                <option key={s} value={s}>
+                  {s === 'ALL' ? 'All India States' : s}
+                </option>
+              ))}
+            </select>
+            <select
+              value={workModeFilter}
+              onChange={(e) => setWorkModeFilter(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-2"
+            >
+              <option value="ALL">All Work Modes</option>
+              <option value="REMOTE">Remote</option>
+              <option value="WFH">Work From Home</option>
+              <option value="HYBRID">Hybrid</option>
+              <option value="ONSITE">Onsite</option>
+            </select>
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-1"
+            >
+              <option value="ALL">IT + Non-IT</option>
+              <option value="IT">IT Jobs</option>
+              <option value="NON_IT">Non-IT</option>
+            </select>
+            <select
+              value={sectorFilter}
+              onChange={(e) => setSectorFilter(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-1"
+            >
+              <option value="ALL">Sector</option>
+              <option value="PRIVATE">Private</option>
+              <option value="GOVERNMENT">Govt</option>
+            </select>
+            <select
+              value={expFilter}
+              onChange={(e) => setExpFilter(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-1"
+            >
+              <option value="ALL">Level</option>
+              <option value="INTERNSHIP">Internship</option>
+              <option value="FRESHER">Fresher</option>
+              <option value="EXPERIENCED">Experienced</option>
+            </select>
+            <button
+              type="submit"
+              className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 md:col-span-1 cursor-pointer"
+            >
+              Filter
+            </button>
           </div>
-          <select
-            value={stateFilter}
-            onChange={(e) => setStateFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-2"
-          >
-            {INDIAN_STATES.map((s) => (
-              <option key={s} value={s}>
-                {s === 'ALL' ? 'All India States' : s}
-              </option>
-            ))}
-          </select>
-          <select
-            value={workModeFilter}
-            onChange={(e) => setWorkModeFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-2"
-          >
-            <option value="ALL">All Work Modes</option>
-            <option value="REMOTE">Remote</option>
-            <option value="WFH">Work From Home</option>
-            <option value="HYBRID">Hybrid</option>
-            <option value="ONSITE">Onsite</option>
-          </select>
-          <select
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-1"
-          >
-            <option value="ALL">IT + Non-IT</option>
-            <option value="IT">IT Jobs</option>
-            <option value="NON_IT">Non-IT</option>
-          </select>
-          <select
-            value={sectorFilter}
-            onChange={(e) => setSectorFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-1"
-          >
-            <option value="ALL">Sector</option>
-            <option value="PRIVATE">Private</option>
-            <option value="GOVERNMENT">Govt</option>
-          </select>
-          <select
-            value={expFilter}
-            onChange={(e) => setExpFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs md:col-span-1"
-          >
-            <option value="ALL">Level</option>
-            <option value="INTERNSHIP">Internship</option>
-            <option value="FRESHER">Fresher</option>
-            <option value="EXPERIENCED">Experienced</option>
-          </select>
-          <button
-            type="submit"
-            className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 md:col-span-1 cursor-pointer"
-          >
-            Filter
-          </button>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs">
+            <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-slate-700">
+              <input
+                type="checkbox"
+                checked={matchResumeOnly}
+                onChange={(e) => setMatchResumeOnly(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+              />
+              <span>Only show jobs matching my Resume &amp; Technical Skills (sorted by best fit)</span>
+            </label>
+            {query.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery('');
+                  loadJobs('');
+                }}
+                className="font-semibold text-indigo-700 hover:underline cursor-pointer"
+              >
+                Clear Search
+              </button>
+            )}
+          </div>
         </form>
       )}
 
@@ -452,6 +532,15 @@ export const JobsAndMatchView: React.FC<JobsAndMatchViewProps> = ({
               ? 'You have not saved any jobs yet.'
               : 'No matching jobs found for these filters.'}
           </p>
+          {mode !== 'saved' && matchResumeOnly && (
+            <button
+              type="button"
+              onClick={() => setMatchResumeOnly(false)}
+              className="mt-3 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Show All Active Jobs
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

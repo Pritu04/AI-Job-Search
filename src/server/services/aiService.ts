@@ -10,6 +10,14 @@ import type {
   ResumeAnalysisResult,
   ResumeRecord,
 } from '../../shared/types.ts';
+import {
+  mergeAtsUpgradeDelta,
+  mergeResumeCustomizationDelta,
+  normalizeParsedResumeData,
+  repairParsedResumeWithRawText,
+  type CompactAtsDelta,
+  type CompactCustomizeDelta,
+} from './resumeOptimizerService.ts';
 
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 
@@ -83,7 +91,9 @@ async function callStructuredAi<T>(opts: {
   prompt: string;
   geminiSchema: Record<string, unknown>;
   jsonSchemaName: string;
+  timeoutMs?: number;
 }): Promise<T> {
+  const timeoutMs = opts.timeoutMs ?? 18000;
   const preferOpenAi =
     process.env.AI_PROVIDER?.trim().toLowerCase() === 'openai' &&
     Boolean(process.env.OPENAI_API_KEY?.trim());
@@ -97,6 +107,7 @@ async function callStructuredAi<T>(opts: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${process.env.OPENAI_API_KEY!.trim()}`,
         },
+        signal: AbortSignal.timeout(timeoutMs),
         body: JSON.stringify({
           model,
           response_format: { type: 'json_object' },
@@ -144,8 +155,9 @@ async function callStructuredAi<T>(opts: {
   }
 
   const ai = getGeminiClient();
-  const maxAttempts = 3;
+  const maxAttempts = 2;
   let lastError: unknown;
+  let useZeroThinking = true;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -153,9 +165,11 @@ async function callStructuredAi<T>(opts: {
         model: GEMINI_MODEL,
         contents: opts.prompt,
         config: {
+          abortSignal: AbortSignal.timeout(timeoutMs),
           systemInstruction: opts.systemInstruction,
           responseMimeType: 'application/json',
           responseSchema: opts.geminiSchema,
+          ...(useZeroThinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
         },
       });
       const text = (response.text ?? '{}').trim();
@@ -173,14 +187,25 @@ async function callStructuredAi<T>(opts: {
     } catch (error) {
       lastError = error;
       const rawMsg = error instanceof Error ? error.message : 'Gemini AI call failed';
-      const isTransient =
-        rawMsg.includes('503') ||
+      if (
+        useZeroThinking &&
+        attempt < maxAttempts &&
+        (rawMsg.includes('400') ||
+          rawMsg.includes('INVALID_ARGUMENT') ||
+          rawMsg.toLowerCase().includes('thinking'))
+      ) {
+        useZeroThinking = false;
+        continue;
+      }
+      const isQuotaError =
         rawMsg.includes('429') ||
-        rawMsg.includes('UNAVAILABLE') ||
-        rawMsg.includes('RESOURCE_EXHAUSTED');
+        rawMsg.includes('RESOURCE_EXHAUSTED') ||
+        rawMsg.toLowerCase().includes('quota');
+      const isTransient503 =
+        !isQuotaError && (rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE'));
 
-      if (isTransient && attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, attempt * 1200));
+      if (isTransient503 && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 700));
         continue;
       }
 
@@ -231,9 +256,12 @@ export async function extractTextFromBinaryWithGemini(
           },
         },
         {
-          text: 'Transcribe and extract all readable resume text from this document/image verbatim in plain text. Preserve contact info, career summary, skills, education, projects, certifications, and work experience accurately without inventing any details.',
+          text: 'Transcribe and extract all readable resume text verbatim in plain text without inventing details.',
         },
       ],
+      config: {
+        abortSignal: AbortSignal.timeout(15000),
+      },
     });
 
     const text = (response.text ?? '').trim();
@@ -273,7 +301,7 @@ export async function extractAndAnalyzeResume(
   rawText: string,
   userId: string,
 ): Promise<{ parsedData: ParsedResumeData; aiAnalysis: ResumeAnalysisResult }> {
-  const clipped = rawText.slice(0, 24000);
+  const clipped = rawText.slice(0, 12000);
   const schema = {
     type: Type.OBJECT,
     properties: {
@@ -375,15 +403,28 @@ export async function extractAndAnalyzeResume(
     },
   };
 
+  const cleanedText = rawText
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .filter((l) => !/^page\s+\d+(?:\s+of\s+\d+)?$/i.test(l.trim()))
+    .join('\n')
+    .slice(0, 12000);
+
   const result = await callStructuredAi<{ parsedData: ParsedResumeData; aiAnalysis: ResumeAnalysisResult }>({
     userId,
     operation: 'RESUME_PARSE_AND_ANALYZE',
     systemInstruction:
-      'You are an accurate Indian career & ATS resume auditor. Extract only facts explicitly present in the resume text. NEVER invent skills, dates, degrees, companies, or achievements. Leave missing fields as empty strings or empty arrays. Evaluate how ATS-friendly the resume is with an honest percentage (0-100) across formattingScore, keywordScore, impactScore, and completenessScore, provide 5-6 concrete atsChecklist checks, list specific atsIssuesToFix from the candidate resume, and suggest relevant industry keywords only as optional recommendations.',
-    prompt: `Extract structured resume fields and perform a comprehensive ATS-friendliness audit on this resume:\n\n${clipped}`,
+      'You are an accurate Indian career & ATS resume auditor. Extract only facts explicitly present in the resume text. NEVER invent skills, dates, degrees, companies, or achievements. Never confuse page markers like "Page 1" with a person name. Leave missing fields empty. Evaluate ATS compatibility (0-100) cleanly with 4-5 concise checklist items and specific issues.',
+    prompt: `Extract structured resume fields and audit ATS friendliness:\n\n${cleanedText}`,
     geminiSchema: schema,
     jsonSchemaName: 'ResumeParseAndAnalysis',
+    timeoutMs: 18000,
   });
+
+  result.parsedData = repairParsedResumeWithRawText(
+    normalizeParsedResumeData(result.parsedData),
+    cleanedText,
+  );
 
   if (result.aiAnalysis?.atsBreakdown) {
     const score = Math.max(0, Math.min(100, Math.round(result.aiAnalysis.atsBreakdown.overallAtsScore || result.aiAnalysis.atsReadabilityScore || 0)));
@@ -521,92 +562,58 @@ export async function customizeResumeForJob(params: {
   const schema = {
     type: Type.OBJECT,
     properties: {
-      customizedData: {
-        type: Type.OBJECT,
-        properties: {
-          fullName: { type: Type.STRING },
-          email: { type: Type.STRING },
-          phone: { type: Type.STRING },
-          location: { type: Type.STRING },
-          careerSummary: { type: Type.STRING },
-          education: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                institution: { type: Type.STRING },
-                degree: { type: Type.STRING },
-                fieldOfStudy: { type: Type.STRING },
-                startYear: { type: Type.STRING },
-                endYear: { type: Type.STRING },
-                grade: { type: Type.STRING },
-              },
-            },
+      careerSummary: { type: Type.STRING },
+      reorderedProjectNames: { type: Type.ARRAY, items: { type: Type.STRING } },
+      prioritizedTechnicalSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
+      optimizedBulletPoints: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            original: { type: Type.STRING },
+            improved: { type: Type.STRING },
           },
-          workExperience: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                company: { type: Type.STRING },
-                title: { type: Type.STRING },
-                location: { type: Type.STRING },
-                startDate: { type: Type.STRING },
-                endDate: { type: Type.STRING },
-                highlights: { type: Type.ARRAY, items: { type: Type.STRING } },
-              },
-            },
-          },
-          technicalSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
-          softSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
-          projects: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                role: { type: Type.STRING },
-                technologies: { type: Type.ARRAY, items: { type: Type.STRING } },
-                description: { type: Type.STRING },
-              },
-            },
-          },
-          certifications: { type: Type.ARRAY, items: { type: Type.STRING } },
-          achievements: { type: Type.ARRAY, items: { type: Type.STRING } },
         },
       },
-      diffSummary: {
-        type: Type.OBJECT,
-        properties: {
-          reorderedProjects: { type: Type.ARRAY, items: { type: Type.STRING } },
-          optimizedBulletPoints: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                original: { type: Type.STRING },
-                improved: { type: Type.STRING },
-              },
-            },
-          },
-          highlightedMatchedSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
-          atsKeywordNotes: { type: Type.ARRAY, items: { type: Type.STRING } },
-        },
-      },
+      highlightedMatchedSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
+      atsKeywordNotes: { type: Type.ARRAY, items: { type: Type.STRING } },
     },
   };
 
-  return callStructuredAi<{
-    customizedData: ParsedResumeData;
-    diffSummary: CustomizedResumeVersion['diffSummary'];
-  }>({
+  const repairedBase = repairParsedResumeWithRawText(
+    params.resume.parsedData,
+    params.resume.rawText,
+  );
+  const compactResume = {
+    careerSummary: repairedBase.careerSummary,
+    technicalSkills: repairedBase.technicalSkills,
+    projects: repairedBase.projects.map((p) => ({
+      name: p.name,
+      technologies: p.technologies,
+      description: p.description.slice(0, 260),
+    })),
+    workExperience: repairedBase.workExperience.map((w) => ({
+      title: w.title,
+      company: w.company,
+      highlights: (w.highlights ?? []).slice(0, 5),
+    })),
+  };
+
+  const delta = await callStructuredAi<CompactCustomizeDelta>({
     userId: params.userId,
     operation: 'RESUME_CUSTOMIZE',
     systemInstruction:
-      'You are an ethical Smart Resume Optimizer. STRICT RULES: NEVER invent work experience, NEVER invent skills or technologies not in the original resume, NEVER invent certifications or educational qualifications, NEVER alter employment dates or company/institution names. Only reorder existing projects/skills by relevance to the target job and polish existing wording for clarity and ATS alignment.',
-    prompt: `Original Resume JSON:\n${JSON.stringify(params.resume.parsedData)}\n\nTarget Job:\nTitle: ${params.job.title}\nCompany: ${params.job.company}\nRequired Skills: ${params.job.requiredSkills.join(', ')}\nDescription: ${params.job.description.slice(0, 4500)}`,
+      'You are an ethical Smart Resume Optimizer. STRICT RULES: NEVER invent work experience, NEVER invent skills or technologies not in the original resume, NEVER alter dates or companies, and NEVER output placeholder phrases like "To be added" or "Employment dates". Output only compact deltas: a clean ATS-friendly careerSummary, reorderedProjectNames, prioritizedTechnicalSkills (subset/reordering of existing skills only), up to 4 optimizedBulletPoints improving existing highlights with strong action verbs, highlightedMatchedSkills, and concise atsKeywordNotes.',
+    prompt: `Resume Summary/Skills/Projects/Bullets:\n${JSON.stringify(compactResume)}\n\nTarget Job:\nTitle: ${params.job.title}\nCompany: ${params.job.company}\nRequired Skills: ${params.job.requiredSkills.join(', ')}\nDescription: ${params.job.description.slice(0, 2200)}`,
     geminiSchema: schema,
-    jsonSchemaName: 'CustomizedResume',
+    jsonSchemaName: 'CustomizedResumeDelta',
+    timeoutMs: 14000,
+  });
+
+  return mergeResumeCustomizationDelta({
+    original: repairedBase,
+    rawText: params.resume.rawText,
+    delta,
   });
 }
 
@@ -688,81 +695,22 @@ export async function makeResumeAtsFriendlyAI(params: {
   const schema = {
     type: Type.OBJECT,
     properties: {
-      atsFriendlyData: {
-        type: Type.OBJECT,
-        properties: {
-          fullName: { type: Type.STRING },
-          email: { type: Type.STRING },
-          phone: { type: Type.STRING },
-          location: { type: Type.STRING },
-          careerSummary: { type: Type.STRING },
-          education: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                institution: { type: Type.STRING },
-                degree: { type: Type.STRING },
-                fieldOfStudy: { type: Type.STRING },
-                startYear: { type: Type.STRING },
-                endYear: { type: Type.STRING },
-                grade: { type: Type.STRING },
-              },
-            },
+      careerSummary: { type: Type.STRING },
+      prioritizedTechnicalSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
+      optimizedBulletPoints: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            original: { type: Type.STRING },
+            improved: { type: Type.STRING },
           },
-          workExperience: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                company: { type: Type.STRING },
-                title: { type: Type.STRING },
-                location: { type: Type.STRING },
-                startDate: { type: Type.STRING },
-                endDate: { type: Type.STRING },
-                highlights: { type: Type.ARRAY, items: { type: Type.STRING } },
-              },
-            },
-          },
-          technicalSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
-          softSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
-          projects: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                role: { type: Type.STRING },
-                technologies: { type: Type.ARRAY, items: { type: Type.STRING } },
-                description: { type: Type.STRING },
-              },
-            },
-          },
-          certifications: { type: Type.ARRAY, items: { type: Type.STRING } },
-          achievements: { type: Type.ARRAY, items: { type: Type.STRING } },
         },
       },
+      appliedImprovements: { type: Type.ARRAY, items: { type: Type.STRING } },
       beforeAtsScore: { type: Type.INTEGER },
       afterAtsScore: { type: Type.INTEGER },
-      appliedImprovements: { type: Type.ARRAY, items: { type: Type.STRING } },
-      diffSummary: {
-        type: Type.OBJECT,
-        properties: {
-          reorderedProjects: { type: Type.ARRAY, items: { type: Type.STRING } },
-          optimizedBulletPoints: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                original: { type: Type.STRING },
-                improved: { type: Type.STRING },
-              },
-            },
-          },
-          highlightedMatchedSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
-          atsKeywordNotes: { type: Type.ARRAY, items: { type: Type.STRING } },
-        },
-      },
+      atsKeywordNotes: { type: Type.ARRAY, items: { type: Type.STRING } },
     },
   };
 
@@ -771,32 +719,37 @@ export async function makeResumeAtsFriendlyAI(params: {
     params.resume.aiAnalysis?.suggestedJobRoles?.[0] ||
     'Best-fit role from candidate background';
 
-  const result = await callStructuredAi<{
-    atsFriendlyData: ParsedResumeData;
-    beforeAtsScore: number;
-    afterAtsScore: number;
-    appliedImprovements: string[];
-    diffSummary: CustomizedResumeVersion['diffSummary'];
-  }>({
+  const repairedBase = repairParsedResumeWithRawText(
+    params.resume.parsedData,
+    params.resume.rawText,
+  );
+  const compactResume = {
+    careerSummary: repairedBase.careerSummary,
+    technicalSkills: repairedBase.technicalSkills,
+    workExperience: repairedBase.workExperience.map((w) => ({
+      title: w.title,
+      company: w.company,
+      highlights: (w.highlights ?? []).slice(0, 5),
+    })),
+    projects: repairedBase.projects.map((p) => ({
+      name: p.name,
+      technologies: p.technologies,
+      description: p.description.slice(0, 220),
+    })),
+  };
+
+  const delta = await callStructuredAi<CompactAtsDelta>({
     userId: params.userId,
     operation: 'RESUME_ATS_UPGRADE',
     systemInstruction:
-      'You are an ethical ATS Resume Optimizer for Indian job seekers. Transform the uploaded resume into a clean, single-column ATS-compliant format. STRICT RULES: NEVER fabricate work experience, NEVER invent skills/tools not present in the original resume, NEVER alter dates, company names, or degrees. Rewrite weak or passive bullets using strong action verbs and crisp ATS phrasing based strictly on existing facts, write a clear ATS-ready career summary, group technicalSkills cleanly, and score honest beforeAtsScore and afterAtsScore (0-100).',
-    prompt: `Target Career Focus: ${targetHint}\nPrevious ATS Score: ${params.resume.aiAnalysis?.atsReadabilityScore ?? 60}%\nPrevious ATS Issues: ${JSON.stringify(params.resume.aiAnalysis?.atsBreakdown?.atsIssuesToFix ?? params.resume.aiAnalysis?.improvementAreas ?? [])}\n\nCandidate Previous Resume JSON:\n${JSON.stringify(params.resume.parsedData)}\n\nOriginal Extracted Text:\n${params.resume.rawText.slice(0, 8000)}`,
+      'You are an ethical ATS Resume Optimizer for Indian job seekers. NEVER fabricate experience, skills, dates, or degrees, and NEVER leave placeholder phrases like "To be added". Output compact improvements: an ATS-ready careerSummary, cleaned prioritizedTechnicalSkills (from existing skills only), up to 4 action-verb optimizedBulletPoints based strictly on existing facts, 3 appliedImprovements, and honest beforeAtsScore and afterAtsScore (0-100).',
+    prompt: `Target Focus: ${targetHint}\nPrevious ATS Score: ${params.resume.aiAnalysis?.atsReadabilityScore ?? 60}%\nIssues: ${JSON.stringify(params.resume.aiAnalysis?.atsBreakdown?.atsIssuesToFix ?? [])}\n\nCompact Resume:\n${JSON.stringify(compactResume)}`,
     geminiSchema: schema,
-    jsonSchemaName: 'AtsFriendlyResumeUpgrade',
+    jsonSchemaName: 'AtsFriendlyDelta',
+    timeoutMs: 14000,
   });
 
-  const before = Math.max(
-    0,
-    Math.min(100, Math.round(result.beforeAtsScore || params.resume.aiAnalysis?.atsReadabilityScore || 55)),
-  );
-  const after = Math.max(before, Math.min(100, Math.round(result.afterAtsScore || Math.min(96, before + 22))));
-  return {
-    ...result,
-    beforeAtsScore: before,
-    afterAtsScore: after,
-  };
+  return mergeAtsUpgradeDelta({ resume: { ...params.resume, parsedData: repairedBase }, delta });
 }
 
 export interface DiscoveredPortalJobItem {

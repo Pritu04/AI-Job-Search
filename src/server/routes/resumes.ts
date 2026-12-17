@@ -5,7 +5,14 @@ import multer from 'multer';
 import { z } from 'zod';
 import { getDb, parseJsonSafe, toBool } from '../db/database.ts';
 import { recordAuditLog, requireAuth, type AuthRequest } from '../middleware/auth.ts';
-import { AiConfigError, extractAndAnalyzeResume, makeResumeAtsFriendlyAI } from '../services/aiService.ts';
+import { extractAndAnalyzeResume, makeResumeAtsFriendlyAI } from '../services/aiService.ts';
+import {
+  makeResumeAtsFriendlyDeterministic,
+  normalizeDiffSummary,
+  normalizeParsedResumeData,
+  parseAndAuditResumeDeterministic,
+  repairParsedResumeWithRawText,
+} from '../services/resumeOptimizerService.ts';
 import {
   extractTextFromResumeBuffer,
   getCanonicalResumeMimeType,
@@ -15,6 +22,107 @@ import {
   validateResumeFileSignature,
 } from '../services/documentService.ts';
 import type { ParsedResumeData, ResumeAnalysisResult, ResumeRecord } from '../../shared/types.ts';
+
+async function replaceResumeDerivedSkills(
+  db: ReturnType<typeof getDb>,
+  userId: string,
+  rawSkills: string[],
+  now: string,
+): Promise<void> {
+  // Always clear previously resume-derived skills so switching or replacing resumes never leaks stale skills
+  await db.execute("DELETE FROM candidate_skills WHERE user_id = $1 AND verified_from = 'RESUME'", [
+    userId,
+  ]);
+
+  const uniqueSkills = new Map<string, string>();
+  for (const rawSkill of rawSkills) {
+    const clean = rawSkill.trim();
+    if (!clean) continue;
+    const norm = clean.toLowerCase();
+    if (!uniqueSkills.has(norm)) uniqueSkills.set(norm, clean);
+  }
+  if (uniqueSkills.size === 0) return;
+
+  const existingSkills = await db.queryAll<{ id: string; normalized_name: string }>(
+    'SELECT id, normalized_name FROM skills',
+  );
+  const skillIdByNorm = new Map(existingSkills.map((r) => [r.normalized_name.toLowerCase(), r.id]));
+
+  const existingCandSkills = await db.queryAll<{ skill_id: string }>(
+    'SELECT skill_id FROM candidate_skills WHERE user_id = $1',
+    [userId],
+  );
+  const candSkillIds = new Set(existingCandSkills.map((r) => r.skill_id));
+
+  for (const [norm, clean] of uniqueSkills.entries()) {
+    let skillId = skillIdByNorm.get(norm);
+    if (!skillId) {
+      skillId = crypto.randomUUID();
+      await db.execute(
+        'INSERT INTO skills (id, name, normalized_name, category, created_at) VALUES ($1, $2, $3, $4, $5)',
+        [skillId, clean, norm, 'TECHNICAL', now],
+      );
+      skillIdByNorm.set(norm, skillId);
+    }
+    if (!candSkillIds.has(skillId)) {
+      await db.execute(
+        'INSERT INTO candidate_skills (id, user_id, skill_id, proficiency_level, verified_from, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+        [crypto.randomUUID(), userId, skillId, 'INTERMEDIATE', 'RESUME', now],
+      );
+      candSkillIds.add(skillId);
+    }
+  }
+}
+
+function collectTechnicalSkillsFromParsed(parsed: ParsedResumeData, ai?: ResumeAnalysisResult | null): string[] {
+  const projectTechs = (parsed.projects ?? []).flatMap((p) => p.technologies ?? []);
+  return [
+    ...(parsed.technicalSkills ?? []),
+    ...projectTechs,
+    ...(ai?.technicalSkills ?? []),
+  ];
+}
+
+async function syncSkillsFromCurrentPrimaryResume(
+  db: ReturnType<typeof getDb>,
+  userId: string,
+  now: string,
+): Promise<void> {
+  const primaryRow = await db.queryOne<Record<string, unknown>>(
+    'SELECT id, is_primary, parsed_data, ai_analysis FROM resumes WHERE user_id = $1 ORDER BY is_primary DESC, created_at DESC LIMIT 1',
+    [userId],
+  );
+  if (!primaryRow) {
+    await replaceResumeDerivedSkills(db, userId, [], now);
+    return;
+  }
+  if (!toBool(primaryRow.is_primary)) {
+    await db.execute('UPDATE resumes SET is_primary = $1 WHERE id = $2', [true, String(primaryRow.id)]);
+  }
+  const parsedData = parseJsonSafe<ParsedResumeData>(primaryRow.parsed_data, {
+    fullName: '',
+    email: '',
+    phone: '',
+    location: '',
+    careerSummary: '',
+    education: [],
+    workExperience: [],
+    technicalSkills: [],
+    softSkills: [],
+    projects: [],
+    certifications: [],
+    achievements: [],
+  });
+  const aiAnalysis = primaryRow.ai_analysis
+    ? parseJsonSafe<ResumeAnalysisResult | null>(primaryRow.ai_analysis, null)
+    : null;
+  await replaceResumeDerivedSkills(
+    db,
+    userId,
+    collectTechnicalSkillsFromParsed(parsedData, aiAnalysis),
+    now,
+  );
+}
 
 const router = express.Router();
 
@@ -114,17 +222,28 @@ router.post('/upload', requireAuth, handleResumeMultipart, async (req: AuthReque
 
     const userId = req.authUser!.id;
     const rawText = await extractTextFromResumeBuffer(req.file.buffer, fileType, userId);
-    const { parsedData, aiAnalysis } = await extractAndAnalyzeResume(rawText, userId);
+
+    let extracted: { parsedData: ParsedResumeData; aiAnalysis: ResumeAnalysisResult };
+    try {
+      extracted = await extractAndAnalyzeResume(rawText, userId);
+    } catch (aiErr) {
+      console.warn(
+        '[Resumes] AI upload audit fallback activated:',
+        aiErr instanceof Error ? aiErr.message : aiErr,
+      );
+      extracted = parseAndAuditResumeDeterministic(rawText);
+    }
+
+    const parsedData = normalizeParsedResumeData(extracted.parsedData);
+    const aiAnalysis = extracted.aiAnalysis;
     const storedFileName = await saveOriginalResumeFile(req.file.buffer, fileType);
     const canonicalMimeType = getCanonicalResumeMimeType(fileType);
 
     const db = getDb();
-    const existingCountRow = await db.queryOne<{ count: number | string }>(
-      'SELECT COUNT(*) as count FROM resumes WHERE user_id = $1',
-      [userId],
-    );
-    const isPrimary = Number(existingCountRow?.count ?? 0) === 0;
     const now = new Date().toISOString();
+    // Newly uploaded resumes immediately become the active primary resume for job matching
+    await db.execute('UPDATE resumes SET is_primary = $1 WHERE user_id = $2', [false, userId]);
+    const isPrimary = true;
     const resumeId = crypto.randomUUID();
     const title =
       (typeof req.body?.title === 'string' && req.body.title.trim()) ||
@@ -155,35 +274,13 @@ router.post('/upload', requireAuth, handleResumeMultipart, async (req: AuthReque
       ],
     );
 
-    // Sync extracted skills into candidate_skills table (non-destructive merge)
-    for (const rawSkill of Array.from(new Set([...parsedData.technicalSkills, ...parsedData.softSkills]))) {
-      const clean = rawSkill.trim();
-      if (!clean) continue;
-      const norm = clean.toLowerCase();
-      let skillRow = await db.queryOne<{ id: string }>(
-        'SELECT id FROM skills WHERE normalized_name = $1',
-        [norm],
-      );
-      if (!skillRow) {
-        const skillId = crypto.randomUUID();
-        await db.execute(
-          'INSERT INTO skills (id, name, normalized_name, category, created_at) VALUES ($1, $2, $3, $4, $5)',
-          [skillId, clean, norm, 'TECHNICAL', now],
-        );
-        skillRow = { id: skillId };
-      }
-      const hasSkill = await db.queryOne<{ id: string }>(
-        'SELECT id FROM candidate_skills WHERE user_id = $1 AND skill_id = $2',
-        [userId, skillRow.id],
-      );
-      if (!hasSkill) {
-        await db.execute(
-          'INSERT INTO candidate_skills (id, user_id, skill_id, proficiency_level, verified_from, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
-          [crypto.randomUUID(), userId, skillRow.id, 'INTERMEDIATE', 'RESUME', now],
-        );
-      }
-    }
-
+    await replaceResumeDerivedSkills(
+      db,
+      userId,
+      collectTechnicalSkillsFromParsed(parsedData, aiAnalysis),
+      now,
+    );
+    await db.execute('DELETE FROM job_matches WHERE user_id = $1 AND resume_id = $2', [userId, resumeId]);
     await recordAuditLog(userId, 'RESUME_UPLOADED', 'resume', resumeId, { fileName: req.file.originalname }, req.ip);
 
     const saved = await db.queryOne<Record<string, unknown>>('SELECT * FROM resumes WHERE id = $1', [resumeId]);
@@ -191,11 +288,6 @@ router.post('/upload', requireAuth, handleResumeMultipart, async (req: AuthReque
   } catch (error) {
     if (error instanceof ResumeValidationError) {
       res.status(400).json({ error: error.message });
-      return;
-    }
-    if (error instanceof AiConfigError) {
-      console.warn('[Resumes] upload skipped:', error.message);
-      res.status(503).json({ error: error.message });
       return;
     }
     console.error('[Resumes] upload error:', error);
@@ -220,16 +312,26 @@ router.post('/from-text', requireAuth, async (req: AuthRequest, res) => {
     const userId = req.authUser!.id;
     const rawText = parsed.data.rawText;
     const buf = Buffer.from(rawText, 'utf8');
-    const { parsedData, aiAnalysis } = await extractAndAnalyzeResume(rawText, userId);
+
+    let extracted: { parsedData: ParsedResumeData; aiAnalysis: ResumeAnalysisResult };
+    try {
+      extracted = await extractAndAnalyzeResume(rawText, userId);
+    } catch (aiErr) {
+      console.warn(
+        '[Resumes] AI from-text audit fallback activated:',
+        aiErr instanceof Error ? aiErr.message : aiErr,
+      );
+      extracted = parseAndAuditResumeDeterministic(rawText);
+    }
+
+    const parsedData = normalizeParsedResumeData(extracted.parsedData);
+    const aiAnalysis = extracted.aiAnalysis;
     const storedFileName = await saveOriginalResumeFile(buf, 'txt');
 
     const db = getDb();
-    const existingCountRow = await db.queryOne<{ count: number | string }>(
-      'SELECT COUNT(*) as count FROM resumes WHERE user_id = $1',
-      [userId],
-    );
-    const isPrimary = Number(existingCountRow?.count ?? 0) === 0;
     const now = new Date().toISOString();
+    await db.execute('UPDATE resumes SET is_primary = $1 WHERE user_id = $2', [false, userId]);
+    const isPrimary = true;
     const resumeId = crypto.randomUUID();
     const title =
       parsed.data.title || (parsedData.fullName ? `${parsedData.fullName} Resume` : 'Pasted Resume');
@@ -259,44 +361,18 @@ router.post('/from-text', requireAuth, async (req: AuthRequest, res) => {
       ],
     );
 
-    for (const rawSkill of Array.from(new Set([...parsedData.technicalSkills, ...parsedData.softSkills]))) {
-      const clean = rawSkill.trim();
-      if (!clean) continue;
-      const norm = clean.toLowerCase();
-      let skillRow = await db.queryOne<{ id: string }>(
-        'SELECT id FROM skills WHERE normalized_name = $1',
-        [norm],
-      );
-      if (!skillRow) {
-        const skillId = crypto.randomUUID();
-        await db.execute(
-          'INSERT INTO skills (id, name, normalized_name, category, created_at) VALUES ($1, $2, $3, $4, $5)',
-          [skillId, clean, norm, 'TECHNICAL', now],
-        );
-        skillRow = { id: skillId };
-      }
-      const hasSkill = await db.queryOne<{ id: string }>(
-        'SELECT id FROM candidate_skills WHERE user_id = $1 AND skill_id = $2',
-        [userId, skillRow.id],
-      );
-      if (!hasSkill) {
-        await db.execute(
-          'INSERT INTO candidate_skills (id, user_id, skill_id, proficiency_level, verified_from, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
-          [crypto.randomUUID(), userId, skillRow.id, 'INTERMEDIATE', 'RESUME', now],
-        );
-      }
-    }
-
+    await replaceResumeDerivedSkills(
+      db,
+      userId,
+      collectTechnicalSkillsFromParsed(parsedData, aiAnalysis),
+      now,
+    );
+    await db.execute('DELETE FROM job_matches WHERE user_id = $1 AND resume_id = $2', [userId, resumeId]);
     await recordAuditLog(userId, 'RESUME_TEXT_IMPORTED', 'resume', resumeId, { length: rawText.length }, req.ip);
 
     const saved = await db.queryOne<Record<string, unknown>>('SELECT * FROM resumes WHERE id = $1', [resumeId]);
     res.status(201).json({ resume: mapResumeRow(saved!) });
   } catch (error) {
-    if (error instanceof AiConfigError) {
-      console.warn('[Resumes] from-text skipped:', error.message);
-      res.status(503).json({ error: error.message });
-      return;
-    }
     console.error('[Resumes] from-text error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to analyze pasted resume' });
   }
@@ -353,6 +429,20 @@ router.put('/:id', requireAuth, async (req: AuthRequest, res) => {
       ],
     );
 
+    const userId = req.authUser!.id;
+    if (toBool(existing.is_primary)) {
+      await replaceResumeDerivedSkills(
+        db,
+        userId,
+        collectTechnicalSkillsFromParsed(updatedData),
+        now,
+      );
+      await db.execute('DELETE FROM job_matches WHERE user_id = $1 AND resume_id = $2', [
+        userId,
+        req.params.id,
+      ]);
+    }
+
     const updated = await db.queryOne<Record<string, unknown>>('SELECT * FROM resumes WHERE id = $1', [req.params.id]);
     res.json({ resume: mapResumeRow(updated!) });
   } catch (error) {
@@ -364,28 +454,52 @@ router.put('/:id', requireAuth, async (req: AuthRequest, res) => {
 router.post('/:id/analyze', requireAuth, async (req: AuthRequest, res) => {
   try {
     const db = getDb();
+    const userId = req.authUser!.id;
     const existing = await db.queryOne<Record<string, unknown>>(
       'SELECT * FROM resumes WHERE id = $1 AND user_id = $2',
-      [req.params.id, req.authUser!.id],
+      [req.params.id, userId],
     );
     if (!existing) {
       res.status(404).json({ error: 'Resume not found' });
       return;
     }
     const rawText = String(existing.raw_text);
-    const { aiAnalysis } = await extractAndAnalyzeResume(rawText, req.authUser!.id);
-    await db.execute('UPDATE resumes SET ai_analysis = $1, updated_at = $2 WHERE id = $3', [
-      JSON.stringify(aiAnalysis),
-      new Date().toISOString(),
-      req.params.id,
-    ]);
-    res.json({ aiAnalysis });
-  } catch (error) {
-    if (error instanceof AiConfigError) {
-      console.warn('[Resumes] analyze skipped:', error.message);
-      res.status(503).json({ error: error.message });
-      return;
+    const currentParsed = parseJsonSafe<ParsedResumeData>(existing.parsed_data, {} as ParsedResumeData);
+    let aiAnalysis: ResumeAnalysisResult;
+    let repairedParsed = repairParsedResumeWithRawText(currentParsed, rawText);
+    try {
+      const aiRes = await extractAndAnalyzeResume(rawText, userId);
+      aiAnalysis = aiRes.aiAnalysis;
+      repairedParsed = repairParsedResumeWithRawText(aiRes.parsedData, rawText);
+    } catch (aiErr) {
+      console.warn(
+        '[Resumes] AI re-analyze fallback activated:',
+        aiErr instanceof Error ? aiErr.message : aiErr,
+      );
+      const det = parseAndAuditResumeDeterministic(rawText);
+      aiAnalysis = det.aiAnalysis;
+      repairedParsed = det.parsedData;
     }
+    const now = new Date().toISOString();
+    const completion = computeResumeCompletion(repairedParsed);
+    await db.execute(
+      'UPDATE resumes SET parsed_data = $1, ai_analysis = $2, completion_percent = $3, updated_at = $4 WHERE id = $5',
+      [JSON.stringify(repairedParsed), JSON.stringify(aiAnalysis), completion, now, req.params.id],
+    );
+    if (toBool(existing.is_primary)) {
+      await replaceResumeDerivedSkills(
+        db,
+        userId,
+        collectTechnicalSkillsFromParsed(repairedParsed, aiAnalysis),
+        now,
+      );
+      await db.execute('DELETE FROM job_matches WHERE user_id = $1 AND resume_id = $2', [
+        userId,
+        req.params.id,
+      ]);
+    }
+    res.json({ aiAnalysis, parsedData: repairedParsed });
+  } catch (error) {
     console.error('[Resumes] analyze error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'AI analysis failed' });
   }
@@ -408,7 +522,23 @@ router.post('/:id/make-ats-friendly', requireAuth, async (req: AuthRequest, res)
     const targetRole =
       typeof req.body?.targetRole === 'string' ? req.body.targetRole.trim() : undefined;
 
-    const upgraded = await makeResumeAtsFriendlyAI({ resume, targetRole, userId });
+    let upgraded: Awaited<ReturnType<typeof makeResumeAtsFriendlyAI>>;
+    try {
+      upgraded = await makeResumeAtsFriendlyAI({ resume, targetRole, userId });
+    } catch (aiErr) {
+      console.warn(
+        '[Resumes] AI make-ats-friendly fallback activated:',
+        aiErr instanceof Error ? aiErr.message : aiErr,
+      );
+      upgraded = makeResumeAtsFriendlyDeterministic({ resume, targetRole });
+    }
+
+    const atsFriendlyData = normalizeParsedResumeData(upgraded.atsFriendlyData, resume.parsedData);
+    const diffSummary = normalizeDiffSummary(upgraded.diffSummary);
+    const appliedImprovements = Array.isArray(upgraded.appliedImprovements)
+      ? upgraded.appliedImprovements.filter(Boolean)
+      : [];
+
     const versionId = crypto.randomUUID();
     const now = new Date().toISOString();
     const roleLabel = targetRole || resume.aiAnalysis?.suggestedJobRoles?.[0] || 'ATS Standard';
@@ -426,8 +556,8 @@ router.post('/:id/make-ats-friendly', requireAuth, async (req: AuthRequest, res)
         roleLabel,
         'ATS-Friendly Format',
         versionName,
-        JSON.stringify(upgraded.atsFriendlyData),
-        JSON.stringify(upgraded.diffSummary),
+        JSON.stringify(atsFriendlyData),
+        JSON.stringify(diffSummary),
         now,
         now,
       ],
@@ -438,16 +568,11 @@ router.post('/:id/make-ats-friendly', requireAuth, async (req: AuthRequest, res)
       versionName,
       beforeAtsScore: upgraded.beforeAtsScore,
       afterAtsScore: upgraded.afterAtsScore,
-      appliedImprovements: upgraded.appliedImprovements,
-      atsFriendlyData: upgraded.atsFriendlyData,
-      diffSummary: upgraded.diffSummary,
+      appliedImprovements,
+      atsFriendlyData,
+      diffSummary,
     });
   } catch (error) {
-    if (error instanceof AiConfigError) {
-      console.warn('[Resumes] make-ats-friendly skipped:', error.message);
-      res.status(503).json({ error: error.message });
-      return;
-    }
     console.error('[Resumes] make-ats-friendly error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to optimize resume for ATS' });
   }
@@ -455,16 +580,23 @@ router.post('/:id/make-ats-friendly', requireAuth, async (req: AuthRequest, res)
 
 router.post('/:id/primary', requireAuth, async (req: AuthRequest, res) => {
   const db = getDb();
+  const userId = req.authUser!.id;
   const existing = await db.queryOne<{ id: string }>(
     'SELECT id FROM resumes WHERE id = $1 AND user_id = $2',
-    [req.params.id, req.authUser!.id],
+    [req.params.id, userId],
   );
   if (!existing) {
     res.status(404).json({ error: 'Resume not found' });
     return;
   }
-  await db.execute('UPDATE resumes SET is_primary = $1 WHERE user_id = $2', [false, req.authUser!.id]);
-  await db.execute('UPDATE resumes SET is_primary = $1 WHERE id = $2', [true, req.params.id]);
+  const now = new Date().toISOString();
+  await db.execute('UPDATE resumes SET is_primary = $1 WHERE user_id = $2', [false, userId]);
+  await db.execute('UPDATE resumes SET is_primary = $1, updated_at = $2 WHERE id = $3', [
+    true,
+    now,
+    req.params.id,
+  ]);
+  await syncSkillsFromCurrentPrimaryResume(db, userId, now);
   res.json({ ok: true });
 });
 
@@ -500,18 +632,24 @@ router.get('/:id/original', requireAuth, async (req: AuthRequest, res) => {
 router.delete('/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
     const db = getDb();
+    const userId = req.authUser!.id;
     const row = await db.queryOne<{ stored_file_path: string }>(
       'SELECT stored_file_path FROM resumes WHERE id = $1 AND user_id = $2',
-      [req.params.id, req.authUser!.id],
+      [req.params.id, userId],
     );
     if (!row) {
       res.status(404).json({ error: 'Resume not found' });
       return;
     }
+    await db.execute('DELETE FROM job_matches WHERE user_id = $1 AND resume_id = $2', [
+      userId,
+      req.params.id,
+    ]);
     await db.execute('DELETE FROM resumes WHERE id = $1 AND user_id = $2', [
       req.params.id,
-      req.authUser!.id,
+      userId,
     ]);
+    await syncSkillsFromCurrentPrimaryResume(db, userId, new Date().toISOString());
     try {
       const safePath = resolveSafeStoragePath(row.stored_file_path);
       if (fs.existsSync(safePath)) await fs.promises.unlink(safePath);

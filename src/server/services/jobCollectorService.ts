@@ -1,18 +1,26 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
+import zlib from 'node:zlib';
 import Parser from 'rss-parser';
 import { getDb, toBool } from '../db/database.ts';
+
+import { textContainsSkill } from './skillMatchService.ts';
 
 const rssParser = new Parser({ timeout: 10000 });
 
 const KNOWN_SKILLS = [
-  'JavaScript', 'TypeScript', 'React', 'Next.js', 'Node.js', 'Express', 'Python',
-  'Django', 'FastAPI', 'Java', 'Spring Boot', 'SQL', 'PostgreSQL', 'MySQL', 'MongoDB',
-  'Redis', 'Docker', 'Kubernetes', 'AWS', 'Azure', 'GCP', 'HTML', 'CSS', 'Tailwind CSS',
-  'Git', 'REST API', 'GraphQL', 'Machine Learning', 'Data Analysis', 'Power BI',
-  'Tableau', 'Excel', 'Pandas', 'NumPy', 'PyTorch', 'TensorFlow', 'C++', 'C#', '.NET',
-  'Go', 'Linux', 'CI/CD', 'QA Testing', 'Selenium', 'Figma', 'Product Management',
-  'Digital Marketing', 'Accounting', 'Tally', 'HR', 'Recruitment', 'Communication',
+  'JavaScript', 'TypeScript', 'React', 'React.js', 'Next.js', 'Angular', 'Vue.js',
+  'Node.js', 'Express', 'Python', 'Django', 'FastAPI', 'Flask',
+  'Java', 'Core Java', 'Spring Boot', 'Spring MVC', 'Spring', 'Hibernate', 'JDBC',
+  'Microservices', 'Maven', 'Gradle', 'JSP', 'Servlets',
+  'SQL', 'PostgreSQL', 'MySQL', 'MongoDB', 'Redis', 'Docker', 'Kubernetes',
+  'AWS', 'Azure', 'GCP', 'HTML', 'HTML5', 'CSS', 'CSS3', 'Tailwind CSS', 'Bootstrap',
+  'Git', 'GitHub', 'Postman', 'REST API', 'RESTful APIs', 'GraphQL',
+  'Machine Learning', 'Data Science', 'Data Analysis', 'Power BI', 'Tableau', 'Excel',
+  'Pandas', 'NumPy', 'PyTorch', 'TensorFlow', 'C++', 'C#', '.NET', 'Go',
+  'Linux', 'CI/CD', 'Jenkins', 'Terraform', 'DevOps', 'QA Testing', 'Selenium',
+  'Figma', 'Product Management', 'Digital Marketing', 'Accounting', 'Tally',
+  'HR', 'Recruitment', 'Communication',
 ];
 
 const INDIA_CITY_TO_STATE: Record<string, string> = {
@@ -439,6 +447,62 @@ export async function runJobCollectionForSource(sourceId: string): Promise<{
       case 'JOOBLE_IN':
         items = await fetchJoobleIndia(source.base_url);
         break;
+      case 'NAUKRI_IN': {
+        const naukriItems = await fetchNaukriIndiaJobs({
+          keywords: 'Software Developer Java Full Stack Python React SQL Data Analyst',
+          skills: ['Java', 'Python', 'React', 'JavaScript', 'SQL', 'Spring Boot', 'Node.js', 'AWS', 'HTML', 'CSS'],
+          location: 'India',
+          limit: 30,
+        });
+        items = naukriItems.map((j) => ({
+          externalJobId: j.applyUrl.slice(-24),
+          title: j.title,
+          company: j.company,
+          description: j.description,
+          originalUrl: j.applyUrl,
+          postedAt: j.postedAt || new Date().toISOString(),
+          salaryDisplay: j.salaryDisplay,
+          salaryMinInr: null,
+          salaryMaxInr: null,
+          locationRaw: j.location,
+          employmentType: j.experienceLevel === 'INTERNSHIP' ? 'INTERNSHIP' : 'FULL_TIME',
+        }));
+        break;
+      }
+      case 'LINKEDIN_IN': {
+        const liBatch = await Promise.allSettled([
+          fetchLinkedInIndiaJobs('Java Developer', 'India'),
+          fetchLinkedInIndiaJobs('Full Stack Developer', 'India'),
+          fetchLinkedInIndiaJobs('React Developer', 'India'),
+          fetchLinkedInIndiaJobs('Python Developer', 'India'),
+        ]);
+        const liItems = liBatch.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
+        const seenUrls = new Set<string>();
+        items = liItems
+          .filter((j) => {
+            if (seenUrls.has(j.applyUrl)) return false;
+            seenUrls.add(j.applyUrl);
+            return true;
+          })
+          .map((j) => ({
+            externalJobId: j.applyUrl.slice(-24),
+            title: j.title,
+            company: j.company,
+            description: j.description,
+            originalUrl: j.applyUrl,
+            postedAt: j.postedAt || new Date().toISOString(),
+            salaryDisplay: j.salaryDisplay,
+            salaryMinInr: null,
+            salaryMaxInr: null,
+            locationRaw: j.location,
+            employmentType: j.experienceLevel === 'INTERNSHIP' ? 'INTERNSHIP' : 'FULL_TIME',
+          }));
+        break;
+      }
+      case 'AI_PORTAL_SEARCH': {
+        items = [];
+        break;
+      }
       case 'RSS_FEED':
         items = await fetchRssFeed(source.base_url);
         break;
@@ -578,17 +642,417 @@ export interface DirectPortalJob {
   requiredSkills: string[];
   description: string;
   applyUrl: string;
+  postedAt?: string;
 }
 
 const PORTAL_HEADERS = {
   'User-Agent':
-    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-  Accept: 'text/html,application/json;q=0.9,*/*;q=0.8',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+  Accept: 'text/html,application/json,application/xml;q=0.9,*/*;q=0.8',
 };
+
+const NAUKRI_CITIES = [
+  'bengaluru', 'bangalore', 'pune', 'mumbai', 'navi-mumbai', 'thane', 'hyderabad',
+  'secunderabad', 'chennai', 'noida', 'greater-noida', 'new-delhi', 'delhi', 'gurugram',
+  'gurgaon', 'faridabad', 'ghaziabad', 'kolkata', 'ahmedabad', 'gandhinagar', 'surat',
+  'vadodara', 'jaipur', 'indore', 'chandigarh', 'mohali', 'kochi', 'thiruvananthapuram',
+  'coimbatore', 'nagpur', 'nashik', 'bhubaneswar', 'mysuru', 'mysore', 'lucknow', 'bhopal',
+  'visakhapatnam', 'vijayawada', 'mangalore', 'mangaluru', 'remote', 'pan-india', 'india',
+];
+
+const TITLE_CASE_SPECIAL: Record<string, string> = {
+  java: 'Java',
+  sql: 'SQL',
+  api: 'API',
+  apis: 'APIs',
+  rest: 'REST',
+  restful: 'RESTful',
+  ui: 'UI',
+  ux: 'UX',
+  qa: 'QA',
+  ai: 'AI',
+  ml: 'ML',
+  aws: 'AWS',
+  gcp: 'GCP',
+  ci: 'CI',
+  cd: 'CD',
+  css: 'CSS',
+  html: 'HTML',
+  js: 'JS',
+  ts: 'TS',
+  it: 'IT',
+  erp: 'ERP',
+  crm: 'CRM',
+  bi: 'BI',
+  etl: 'ETL',
+  sde: 'SDE',
+  pvt: 'Pvt',
+  ltd: 'Ltd',
+  llp: 'LLP',
+  hr: 'HR',
+  ios: 'iOS',
+  sap: 'SAP',
+  net: '.NET',
+  dotnet: '.NET',
+  php: 'PHP',
+  sdk: 'SDK',
+  nodejs: 'Node.js',
+  reactjs: 'React.js',
+  nextjs: 'Next.js',
+  springboot: 'Spring Boot',
+  hcltech: 'HCLTech',
+  tcs: 'TCS',
+  pwc: 'PwC',
+  ey: 'EY',
+  kpmg: 'KPMG',
+  ibm: 'IBM',
+};
+
+const KNOWN_TWO_WORD_COMPANIES = [
+  'pwc acceleration center',
+  'accenture solutions pvt ltd',
+  'tata consultancy services',
+  'cognizant technology solutions',
+  'capgemini technology services',
+  'quess it solutions',
+  'nationwide mutual insurance company',
+  'advance career solutions',
+  'tech mahindra',
+  'hcl technologies',
+  'persistent systems',
+  'infosys limited',
+  'wipro limited',
+  'oracle india',
+];
+
+const COMPANY_SUFFIX_WORDS = new Set([
+  'solutions',
+  'technologies',
+  'technology',
+  'systems',
+  'services',
+  'company',
+  'consulting',
+  'consultancy',
+  'labs',
+  'corp',
+  'inc',
+  'group',
+  'infotech',
+  'softech',
+  'enterprises',
+  'ventures',
+  'global',
+]);
+
+function formatNaukriTokens(tokens: string[]): string {
+  return tokens
+    .map((t) => {
+      const low = t.toLowerCase();
+      if (TITLE_CASE_SPECIAL[low]) return TITLE_CASE_SPECIAL[low];
+      return low.charAt(0).toUpperCase() + low.slice(1);
+    })
+    .join(' ');
+}
+
+function parseNaukriJobIdDate(jobId: string, fallbackIso: string): string {
+  if (/^\d{12}$/.test(jobId)) {
+    const dd = Number(jobId.slice(0, 2));
+    const mm = Number(jobId.slice(2, 4));
+    const yy = Number(jobId.slice(4, 6));
+    const year = 2000 + yy;
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31 && year >= 2024 && year <= 2027) {
+      const d = new Date(Date.UTC(year, mm - 1, dd));
+      if (!Number.isNaN(d.getTime()) && d.getTime() <= Date.now() + 86400000) {
+        return d.toISOString();
+      }
+    }
+  }
+  return fallbackIso;
+}
+
+interface NaukriParsedEntry {
+  url: string;
+  lastmod: string;
+  slugLower: string;
+}
+
+const naukriSitemapCache: {
+  indexFetchedAt: number;
+  sitemapUrls: string[];
+  entriesBySitemap: Map<string, { fetchedAt: number; entries: NaukriParsedEntry[] }>;
+} = {
+  indexFetchedAt: 0,
+  sitemapUrls: [],
+  entriesBySitemap: new Map(),
+};
+
+async function getNaukriJobSitemapUrls(): Promise<string[]> {
+  if (
+    naukriSitemapCache.sitemapUrls.length > 0 &&
+    Date.now() - naukriSitemapCache.indexFetchedAt < 30 * 60 * 1000
+  ) {
+    return naukriSitemapCache.sitemapUrls;
+  }
+  const res = await fetch('https://www.naukri.com/sitemap.xml', {
+    headers: PORTAL_HEADERS,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return [];
+  const xml = await res.text();
+  const urls = [...xml.matchAll(/<loc>([^<]+)<\/loc>/gi)]
+    .map((m) => m[1].trim())
+    .filter((u) => u.includes('jobDescPages'));
+  if (urls.length > 0) {
+    naukriSitemapCache.sitemapUrls = urls;
+    naukriSitemapCache.indexFetchedAt = Date.now();
+  }
+  return urls;
+}
+
+async function fetchSingleNaukriSitemap(sitemapUrl: string): Promise<NaukriParsedEntry[]> {
+  const cached = naukriSitemapCache.entriesBySitemap.get(sitemapUrl);
+  if (cached && Date.now() - cached.fetchedAt < 15 * 60 * 1000) {
+    return cached.entries;
+  }
+  const res = await fetch(sitemapUrl, {
+    headers: PORTAL_HEADERS,
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) return [];
+  const buf = Buffer.from(await res.arrayBuffer());
+  let xml = '';
+  try {
+    xml = zlib.gunzipSync(buf).toString('utf8');
+  } catch {
+    xml = buf.toString('utf8');
+  }
+
+  const entries: NaukriParsedEntry[] = [];
+  const urlRe = /<url>\s*<loc>(https:\/\/www\.naukri\.com\/job-listings-[^<]+)<\/loc>(?:\s*<lastmod>([^<]+)<\/lastmod>)?/gi;
+  let match: RegExpExecArray | null;
+  while ((match = urlRe.exec(xml)) !== null) {
+    const url = match[1].trim();
+    const lastmod = match[2]?.trim() || new Date().toISOString();
+    entries.push({
+      url,
+      lastmod,
+      slugLower: url.replace(/^https?:\/\/[^/]+\/job-listings-/i, '').toLowerCase(),
+    });
+  }
+
+  if (entries.length > 0) {
+    naukriSitemapCache.entriesBySitemap.set(sitemapUrl, {
+      fetchedAt: Date.now(),
+      entries,
+    });
+  }
+  return entries;
+}
+
+function parseNaukriListingEntry(entry: NaukriParsedEntry): DirectPortalJob {
+  const slug = entry.url.replace(/^https?:\/\/[^/]+\/job-listings-/i, '');
+  const expMatch = slug.match(/^(.*?)-(\d+)-to-(\d+)-years-(\d{12})$/i);
+  const fresherMatch = !expMatch ? slug.match(/^(.*?)-(?:fresher|freshers)-(\d{12})$/i) : null;
+  const plainMatch = !expMatch && !fresherMatch ? slug.match(/^(.*?)-(\d{12})$/i) : null;
+
+  const body = expMatch?.[1] || fresherMatch?.[1] || plainMatch?.[1] || slug;
+  const expMin = expMatch ? Number(expMatch[2]) : 0;
+  const expMax = expMatch ? Number(expMatch[3]) : fresherMatch ? 1 : 3;
+  const jobId = expMatch?.[4] || fresherMatch?.[2] || plainMatch?.[2] || slug.slice(-12);
+
+  let words = body.split('-').filter(Boolean);
+  const foundCities: string[] = [];
+  let stripped = true;
+  while (stripped && words.length > 2) {
+    stripped = false;
+    const last1 = words[words.length - 1].toLowerCase();
+    const last2 = words.length >= 2 ? `${words[words.length - 2].toLowerCase()}-${last1}` : '';
+    if (
+      last2 === 'bangalore-rural' ||
+      last2 === 'navi-mumbai' ||
+      last2 === 'new-delhi' ||
+      last2 === 'greater-noida' ||
+      last2 === 'pan-india'
+    ) {
+      foundCities.unshift(
+        last2 === 'bangalore-rural'
+          ? 'Bengaluru'
+          : formatNaukriTokens([words[words.length - 2], words[words.length - 1]]),
+      );
+      words = words.slice(0, -2);
+      stripped = true;
+    } else if (NAUKRI_CITIES.includes(last1)) {
+      if (last1 !== 'rural' && last1 !== 'india') {
+        foundCities.unshift(
+          last1 === 'bangalore' ? 'Bengaluru' : last1.charAt(0).toUpperCase() + last1.slice(1),
+        );
+      }
+      words = words.slice(0, -1);
+      stripped = true;
+    }
+  }
+
+  let company = 'Employer via Naukri.com';
+  let titleWords = words;
+  const bodyRemaining = words.join(' ').toLowerCase();
+  const matchedCorp = KNOWN_TWO_WORD_COMPANIES.find((c) => bodyRemaining.endsWith(` ${c}`));
+  if (matchedCorp) {
+    const corpWordCount = matchedCorp.split(' ').length;
+    if (words.length > corpWordCount) {
+      company = formatNaukriTokens(words.slice(-corpWordCount));
+      titleWords = words.slice(0, -corpWordCount);
+    }
+  } else {
+    const lowerWords = words.map((w) => w.toLowerCase());
+    const corpSuffixIdx = lowerWords.lastIndexOf('ltd');
+    const pvtIdx = lowerWords.lastIndexOf('pvt');
+    const limitedIdx = lowerWords.lastIndexOf('limited');
+    const indiaIdx = lowerWords.lastIndexOf('india');
+    const lastWord = lowerWords[lowerWords.length - 1] ?? '';
+
+    if (
+      words.length >= 4 &&
+      (corpSuffixIdx >= words.length - 2 || limitedIdx >= words.length - 2 || pvtIdx >= words.length - 3)
+    ) {
+      const startIdx = Math.max(1, words.length - 4);
+      company = formatNaukriTokens(words.slice(startIdx));
+      titleWords = words.slice(0, startIdx);
+    } else if (words.length >= 4 && indiaIdx === words.length - 1) {
+      const startIdx = Math.max(1, words.length - 3);
+      company = formatNaukriTokens(words.slice(startIdx));
+      titleWords = words.slice(0, startIdx);
+    } else if (words.length >= 4 && COMPANY_SUFFIX_WORDS.has(lastWord)) {
+      const compLen = words.length >= 6 ? 2 : 1;
+      company = formatNaukriTokens(words.slice(-compLen));
+      titleWords = words.slice(0, -compLen);
+    } else if (words.length >= 3) {
+      company = formatNaukriTokens(words.slice(-1));
+      titleWords = words.slice(0, -1);
+    }
+  }
+
+  // Strip duplicate trailing company name in title (e.g. "java-full-stack-developer-infosys-infosys")
+  if (titleWords.length >= 3 && company !== 'Employer via Naukri.com') {
+    const compWordLower = company.toLowerCase().split(' ')[0];
+    if (titleWords[titleWords.length - 1].toLowerCase() === compWordLower) {
+      titleWords = titleWords.slice(0, -1);
+    }
+  }
+
+  const title = formatNaukriTokens(titleWords) || 'Software Developer';
+  const cityText = Array.from(new Set(foundCities)).slice(0, 2).join(', ') || 'India';
+  const isRemote = slug.includes('work-from-home') || slug.includes('wfh') || slug.includes('remote');
+  const expLevel: DirectPortalJob['experienceLevel'] =
+    slug.includes('intern')
+      ? 'INTERNSHIP'
+      : expMin === 0 && expMax <= 2
+        ? 'FRESHER'
+        : 'EXPERIENCED';
+  const expText = expMatch ? `${expMin}–${expMax} yrs` : fresherMatch ? 'Fresher (0–1 yr)' : '0–3 yrs';
+  const skills = extractSkillsFromText(`${title} ${slug.replace(/-/g, ' ')}`);
+
+  return {
+    title,
+    company,
+    portalName: 'Naukri.com',
+    location: `${cityText}, India`,
+    workMode: isRemote ? 'REMOTE' : 'ONSITE',
+    experienceLevel: expLevel,
+    salaryDisplay: 'View package on Naukri.com',
+    requiredSkills: skills,
+    description: `${title} opening at ${company} in ${cityText}, India (${expText} experience). Real job listing indexed from Naukri.com.${skills.length > 0 ? ` Key skills: ${skills.join(', ')}.` : ''}`,
+    applyUrl: entry.url,
+    postedAt: parseNaukriJobIdDate(jobId, entry.lastmod),
+  };
+}
+
+export async function fetchNaukriIndiaJobs(params: {
+  keywords: string;
+  skills: string[];
+  location: string;
+  limit?: number;
+}): Promise<DirectPortalJob[]> {
+  try {
+    const allSitemaps = await getNaukriJobSitemapUrls();
+    if (allSitemaps.length === 0) return [];
+
+    const locLower = params.location.toLowerCase();
+    const cityMap: Array<[string[], string]> = [
+      [['pune'], 'Pune'],
+      [['bengaluru', 'bangalore'], 'Bangalore'],
+      [['mumbai', 'thane', 'navi mumbai'], 'Mumbai'],
+      [['hyderabad', 'secunderabad'], 'Hyderabad'],
+      [['chennai'], 'Chennai'],
+      [['noida'], 'Noida'],
+      [['delhi', 'new delhi', 'gurugram', 'gurgaon'], 'Delhi'],
+      [['kolkata'], 'Kolkata'],
+      [['ahmedabad'], 'Ahmedabad'],
+    ];
+
+    let chosen: string[] = [];
+    for (const [aliases, token] of cityMap) {
+      if (aliases.some((a) => locLower.includes(a))) {
+        chosen = allSitemaps.filter((u) => u.toLowerCase().includes(token.toLowerCase()));
+        break;
+      }
+    }
+    if (chosen.length === 0) {
+      const defaults = ['Bangalore', 'Pune-2', 'Hyderabad-2', 'Mumbai-2', 'Noida'];
+      chosen = defaults
+        .map((d) => allSitemaps.find((u) => u.includes(`jobDescPages${d}`)))
+        .filter((u): u is string => Boolean(u));
+    }
+    const targetSitemaps = chosen.slice(0, 3);
+    const settled = await Promise.allSettled(targetSitemaps.map(fetchSingleNaukriSitemap));
+    const allEntries = settled.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
+    if (allEntries.length === 0) return [];
+
+    const searchSkills = Array.from(
+      new Set([
+        ...params.skills.map((s) => s.trim()).filter((s) => s.length >= 2),
+        ...params.keywords
+          .split(/[\s,]+/)
+          .map((t) => t.trim())
+          .filter((t) => t.length >= 3 && !['developer', 'engineer', 'software', 'india'].includes(t.toLowerCase())),
+      ]),
+    ).slice(0, 14);
+
+    const scored: Array<{ entry: NaukriParsedEntry; score: number }> = [];
+    for (const entry of allEntries) {
+      const text = entry.slugLower.replace(/-/g, ' ');
+      let hits = 0;
+      for (const skill of searchSkills) {
+        if (textContainsSkill(text, skill)) hits += 1;
+      }
+      if (hits === 0) continue;
+
+      let recencyBoost = 0;
+      if (/\b\d{4}26\d{6}$/.test(entry.slugLower)) recencyBoost += 2;
+      const expMatch = entry.slugLower.match(/-(\d+)-to-(\d+)-years-/);
+      const expBoost = expMatch && Number(expMatch[1]) <= 3 ? 2 : 0;
+      scored.push({ entry, score: hits * 5 + recencyBoost + expBoost });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const maxCount = params.limit ?? 18;
+    const out: DirectPortalJob[] = [];
+    const seen = new Set<string>();
+    for (const item of scored) {
+      if (seen.has(item.entry.url)) continue;
+      seen.add(item.entry.url);
+      out.push(parseNaukriListingEntry(item.entry));
+      if (out.length >= maxCount) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
 
 async function fetchLinkedInIndiaJobs(keywords: string, location: string): Promise<DirectPortalJob[]> {
   const loc = location && location.toLowerCase() !== 'india' ? `${location}, India` : 'India';
-  const url = `https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords=${encodeURIComponent(keywords)}&location=${encodeURIComponent(loc)}&start=0`;
+  const url = `https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords=${encodeURIComponent(keywords)}&location=${encodeURIComponent(loc)}&f_TPR=r2592000&start=0`;
   const res = await fetch(url, { headers: PORTAL_HEADERS, signal: AbortSignal.timeout(9000) });
   if (!res.ok) return [];
   const html = await res.text();
@@ -602,6 +1066,7 @@ async function fetchLinkedInIndiaJobs(keywords: string, location: string): Promi
       block.match(/<h4[^>]*class="[^"]*base-search-card__subtitle[^"]*"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) ||
       block.match(/<h4[^>]*class="[^"]*base-search-card__subtitle[^"]*"[^>]*>([\s\S]*?)<\/h4>/i);
     const locMatch = block.match(/<span[^>]*class="[^"]*job-search-card__location[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+    const dateMatch = block.match(/datetime="([^"]+)"/i);
 
     const title = stripHtml(titleMatch?.[1] || '');
     const company = stripHtml(companyMatch?.[1] || '');
@@ -619,10 +1084,11 @@ async function fetchLinkedInIndiaJobs(keywords: string, location: string): Promi
       experienceLevel: meta.experienceLevel,
       salaryDisplay: 'View on LinkedIn',
       requiredSkills: extractSkillsFromText(`${title} ${keywords}`),
-      description: `${title} opening at ${company || 'verified employer'} in ${jobLoc || loc}. Discovered on LinkedIn Jobs India matching your resume skills (${keywords}).`,
+      description: `${title} opening at ${company || 'verified employer'} in ${jobLoc || loc}. Real job listing fetched from LinkedIn Jobs India matching your resume skills (${keywords}).`,
       applyUrl,
+      postedAt: dateMatch?.[1] ? new Date(dateMatch[1]).toISOString() : new Date().toISOString(),
     });
-    if (out.length >= 8) break;
+    if (out.length >= 10) break;
   }
   return out;
 }
@@ -664,48 +1130,36 @@ async function fetchInternshalaJobs(keywords: string): Promise<DirectPortalJob[]
       experienceLevel: 'FRESHER',
       salaryDisplay: 'Listed on Internshala',
       requiredSkills: extractSkillsFromText(`${title} ${keywords}`),
-      description: `${title} role at ${company} (${loc}) discovered on Internshala matching your resume profile.`,
+      description: `${title} role at ${company} (${loc}) listed on Internshala.`,
       applyUrl: `https://internshala.com${pathPart}`,
     });
-    if (out.length >= 5) break;
+    if (out.length >= 4) break;
   }
   return out;
 }
 
-async function fetchRemotiveSearchJobs(keywords: string): Promise<DirectPortalJob[]> {
-  const url = `https://remotive.com/api/remote-jobs?search=${encodeURIComponent(keywords)}&limit=10`;
-  const res = await fetch(url, { headers: PORTAL_HEADERS, signal: AbortSignal.timeout(9000) });
-  if (!res.ok) return [];
-  const data = (await res.json()) as {
-    jobs?: Array<{
-      url: string;
-      title: string;
-      company_name: string;
-      candidate_required_location?: string;
-      salary?: string;
-      description?: string;
-    }>;
-  };
-  const out: DirectPortalJob[] = [];
-  for (const j of data.jobs ?? []) {
-    const geo = (j.candidate_required_location || '').toLowerCase();
-    if (geo && !/india|worldwide|anywhere|apac|asia/i.test(geo)) continue;
-    const desc = stripHtml(j.description || '');
-    out.push({
-      title: j.title,
-      company: j.company_name,
-      portalName: 'Remotive',
-      location: j.candidate_required_location || 'Remote — India Eligible',
-      workMode: 'REMOTE',
-      experienceLevel: classifyJobMetadata(j.title, desc, 'Remote').experienceLevel,
-      salaryDisplay: j.salary?.trim() || 'Competitive Remote Package',
-      requiredSkills: extractSkillsFromText(`${j.title} ${desc}`),
-      description: desc.slice(0, 600),
-      applyUrl: j.url,
-    });
-    if (out.length >= 5) break;
+function jobMatchesCandidateIntent(
+  job: Pick<DirectPortalJob, 'title' | 'description' | 'requiredSkills'>,
+  roles: string[],
+  skills: string[],
+): boolean {
+  const haystack = `${job.title} ${job.description} ${job.requiredSkills.join(' ')}`.toLowerCase();
+  const specificSkills = skills.filter(
+    (s) =>
+      s.trim().length >= 2 &&
+      !['communication', 'teamwork', 'leadership', 'json', 'oop', 'git', 'github'].includes(
+        s.trim().toLowerCase(),
+      ),
+  );
+  if (specificSkills.some((skill) => textContainsSkill(haystack, skill))) {
+    return true;
   }
-  return out;
+  const roleTokens = roles
+    .join(' ')
+    .toLowerCase()
+    .split(/[^a-z0-9+#.]+/)
+    .filter((t) => t.length >= 3 && !['the', 'and', 'for', 'with', 'engineer', 'developer'].includes(t));
+  return roleTokens.some((tok) => haystack.includes(tok));
 }
 
 export async function fetchDirectPortalJobsForResume(params: {
@@ -714,38 +1168,55 @@ export async function fetchDirectPortalJobsForResume(params: {
   location: string;
   portals: string[];
 }): Promise<DirectPortalJob[]> {
-  const roleQuery = params.roles[0] || params.skills[0] || 'Software Developer';
-  const skillFallback = params.skills[0] || 'Software';
-  const skillQuery = params.skills.slice(0, 2).join(' ');
-  const combinedQuery = `${roleQuery} ${skillQuery}`.trim();
+  const cleanSkills = Array.from(new Set(params.skills.map((s) => s.trim()).filter(Boolean)));
+  const roleQuery = params.roles[0] || cleanSkills[0] || 'Software Developer';
+  const primarySkill = cleanSkills[0] || 'Software';
+  const secondarySkill = cleanSkills.find(
+    (s) => s.toLowerCase() !== primarySkill.toLowerCase() && !roleQuery.toLowerCase().includes(s.toLowerCase()),
+  );
+  const topTwoSkills = cleanSkills.slice(0, 2).join(' ').trim() || roleQuery;
+  const combinedQuery = `${roleQuery} ${topTwoSkills}`.trim();
   const portalsLower = params.portals.map((p) => p.toLowerCase());
+
+  const includeNaukri = portalsLower.some((p) => p.includes('naukri')) || portalsLower.length === 0;
+  const includeLinkedIn = portalsLower.some((p) => p.includes('linkedin')) || portalsLower.length === 0;
+  const includeInternshala = portalsLower.some((p) => p.includes('internshala'));
 
   const tasks: Array<Promise<DirectPortalJob[]>> = [];
 
-  if (portalsLower.some((p) => p.includes('linkedin')) || portalsLower.length === 0) {
+  if (includeNaukri) {
+    tasks.push(
+      fetchNaukriIndiaJobs({
+        keywords: `${roleQuery} ${topTwoSkills}`,
+        skills: cleanSkills,
+        location: params.location || 'India',
+        limit: 18,
+      }),
+    );
+  }
+
+  if (includeLinkedIn) {
     tasks.push(
       fetchLinkedInIndiaJobs(roleQuery, params.location).then((res) =>
-        res.length > 0 ? res : fetchLinkedInIndiaJobs(skillFallback, 'India'),
+        res.length > 0 ? res : fetchLinkedInIndiaJobs(topTwoSkills, params.location),
       ),
     );
+    if (topTwoSkills.toLowerCase() !== roleQuery.toLowerCase()) {
+      tasks.push(fetchLinkedInIndiaJobs(topTwoSkills, 'India'));
+    }
+    if (secondarySkill) {
+      tasks.push(fetchLinkedInIndiaJobs(`${secondarySkill} Developer`, params.location));
+    }
   }
-  if (portalsLower.some((p) => p.includes('internshala')) || portalsLower.length === 0) {
-    tasks.push(
-      fetchInternshalaJobs(skillFallback).then((res) =>
-        res.length > 0 ? res : fetchInternshalaJobs(roleQuery),
-      ),
-    );
+
+  if (includeInternshala) {
+    tasks.push(fetchInternshalaJobs(primarySkill));
   }
-  tasks.push(
-    fetchRemotiveSearchJobs(skillFallback).then((res) =>
-      res.length > 0 ? res : fetchRemotiveSearchJobs(roleQuery),
-    ),
-  );
 
   if (process.env.ADZUNA_APP_ID?.trim() && process.env.ADZUNA_APP_KEY?.trim()) {
     tasks.push(
       fetchAdzunaIndia('https://api.adzuna.com/v1/api/jobs/in/search/1').then((items) =>
-        items.slice(0, 5).map((j) => ({
+        items.slice(0, 8).map((j) => ({
           title: j.title,
           company: j.company,
           portalName: 'Adzuna India',
@@ -763,7 +1234,7 @@ export async function fetchDirectPortalJobsForResume(params: {
   if (process.env.JOOBLE_API_KEY?.trim()) {
     tasks.push(
       fetchJoobleIndia('https://jooble.org/api/').then((items) =>
-        items.slice(0, 5).map((j) => ({
+        items.slice(0, 8).map((j) => ({
           title: j.title,
           company: j.company,
           portalName: 'Jooble India',
@@ -780,11 +1251,25 @@ export async function fetchDirectPortalJobsForResume(params: {
   }
 
   const settled = await Promise.allSettled(tasks);
-  const collected: DirectPortalJob[] = [];
+  const naukriList: DirectPortalJob[] = [];
+  const linkedinList: DirectPortalJob[] = [];
+  const otherList: DirectPortalJob[] = [];
+  const seen = new Set<string>();
+
   for (const res of settled) {
     if (res.status === 'fulfilled') {
-      collected.push(...res.value);
+      for (const job of res.value) {
+        const key = `${job.title.toLowerCase()}|${job.company.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        if (!jobMatchesCandidateIntent(job, params.roles, cleanSkills)) continue;
+        seen.add(key);
+        if (job.portalName === 'Naukri.com') naukriList.push(job);
+        else if (job.portalName === 'LinkedIn') linkedinList.push(job);
+        else otherList.push(job);
+      }
     }
   }
-  return collected;
+
+  // Return mostly Naukri.com jobs first, alongside real LinkedIn India jobs
+  return [...naukriList, ...linkedinList, ...otherList];
 }

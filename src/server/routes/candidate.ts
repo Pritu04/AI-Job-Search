@@ -45,8 +45,8 @@ router.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
       'SELECT completion_percent FROM candidate_profiles WHERE user_id = $1',
       [userId],
     );
-    const primaryResume = await db.queryOne<{ completion_percent: number }>(
-      'SELECT completion_percent FROM resumes WHERE user_id = $1 ORDER BY is_primary DESC, created_at DESC LIMIT 1',
+    const primaryResume = await db.queryOne<{ id: string; completion_percent: number }>(
+      'SELECT id, completion_percent FROM resumes WHERE user_id = $1 ORDER BY is_primary DESC, created_at DESC LIMIT 1',
       [userId],
     );
 
@@ -56,10 +56,12 @@ router.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
       [true, todayCutoff],
     );
 
-    const matchStats = await db.queryAll<{ overall_score: number }>(
-      'SELECT overall_score FROM job_matches WHERE user_id = $1',
-      [userId],
-    );
+    const matchStats = primaryResume
+      ? await db.queryAll<{ overall_score: number }>(
+          'SELECT overall_score FROM job_matches WHERE user_id = $1 AND resume_id = $2',
+          [userId, primaryResume.id],
+        )
+      : [];
     const highMatchCount = matchStats.filter((m) => m.overall_score >= 70).length;
 
     const appRows = await db.queryAll<{ status: string }>(
@@ -72,18 +74,20 @@ router.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
     ).length;
     const interviewCount = appRows.filter((a) => a.status === 'INTERVIEW_SCHEDULED').length;
 
-    const recRows = await db.queryAll<Record<string, unknown>>(
-      `SELECT j.*, m.overall_score, m.skills_score, m.experience_score, m.role_score, m.education_score,
-              m.location_score, m.salary_score, m.matching_skills, m.missing_skills, m.unverified_skills,
-              m.experience_compatibility, m.education_compatibility, m.location_compatibility, m.ai_recommendation,
-              m.calculated_at, m.resume_id
-       FROM job_matches m
-       JOIN jobs j ON j.id = m.job_id
-       WHERE m.user_id = $1 AND j.is_active = $2
-       ORDER BY m.overall_score DESC, j.posted_at DESC
-       LIMIT 6`,
-      [userId, true],
-    );
+    const recRows = primaryResume
+      ? await db.queryAll<Record<string, unknown>>(
+          `SELECT j.*, m.overall_score, m.skills_score, m.experience_score, m.role_score, m.education_score,
+                  m.location_score, m.salary_score, m.matching_skills, m.missing_skills, m.unverified_skills,
+                  m.experience_compatibility, m.education_compatibility, m.location_compatibility, m.ai_recommendation,
+                  m.calculated_at, m.resume_id
+           FROM job_matches m
+           JOIN jobs j ON j.id = m.job_id
+           WHERE m.user_id = $1 AND m.resume_id = $2 AND j.is_active = $3
+           ORDER BY m.overall_score DESC, j.posted_at DESC
+           LIMIT 6`,
+          [userId, primaryResume.id, true],
+        )
+      : [];
 
     const recentRecommendations: JobWithMatch[] = recRows.map((r) => ({
       id: String(r.id),

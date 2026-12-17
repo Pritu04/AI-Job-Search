@@ -43,7 +43,7 @@ export const ResumeStudioAndCoverLetterView: React.FC<ResumeStudioAndCoverLetter
   useEffect(() => {
     Promise.all([
       apiFetch<{ resumes: ResumeRecord[] }>('/api/resumes'),
-      apiFetch<{ jobs: JobWithMatch[] }>('/api/jobs'),
+      apiFetch<{ jobs: JobWithMatch[] }>('/api/jobs?sort=match'),
       apiFetch<{ versions: CustomizedResumeVersion[] }>('/api/studio/versions'),
       apiFetch<{ coverLetters: CoverLetterRecord[] }>('/api/studio/cover-letters'),
     ])
@@ -214,7 +214,7 @@ export const ResumeStudioAndCoverLetterView: React.FC<ResumeStudioAndCoverLetter
             >
               {jobs.map((j) => (
                 <option key={j.id} value={j.id}>
-                  {j.title} — {j.company}
+                  {j.title} — {j.company}{j.match ? ` (${j.match.overallScore}% match)` : ''}
                 </option>
               ))}
             </select>
@@ -266,8 +266,13 @@ export const ResumeStudioAndCoverLetterView: React.FC<ResumeStudioAndCoverLetter
                     </h3>
                     <p className="text-xs text-slate-500">
                       Highlighted Matched Skills:{' '}
-                      {activeVersion.diffSummary.highlightedMatchedSkills.join(', ') || 'Aligned'}
+                      {(activeVersion.diffSummary?.highlightedMatchedSkills ?? []).join(', ') || 'Aligned'}
                     </p>
+                    {(activeVersion.diffSummary?.atsKeywordNotes ?? []).length > 0 && (
+                      <p className="mt-1 text-xs font-medium text-emerald-700">
+                        {(activeVersion.diffSummary?.atsKeywordNotes ?? []).slice(-1)[0]}
+                      </p>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -333,13 +338,13 @@ export const ResumeStudioAndCoverLetterView: React.FC<ResumeStudioAndCoverLetter
                 </div>
 
                 {/* Bullet improvements */}
-                {activeVersion.diffSummary.optimizedBulletPoints.length > 0 && (
+                {(activeVersion.diffSummary?.optimizedBulletPoints ?? []).length > 0 && (
                   <div className="mt-5 border-t border-slate-200 pt-4">
                     <p className="text-xs font-semibold text-slate-700">
                       Refined Wording Comparison
                     </p>
                     <div className="mt-2 space-y-2">
-                      {activeVersion.diffSummary.optimizedBulletPoints.slice(0, 4).map((b, idx) => (
+                      {(activeVersion.diffSummary?.optimizedBulletPoints ?? []).slice(0, 4).map((b, idx) => (
                         <div
                           key={idx}
                           className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs md:grid-cols-2"
@@ -358,7 +363,7 @@ export const ResumeStudioAndCoverLetterView: React.FC<ResumeStudioAndCoverLetter
                   </label>
                   <input
                     type="text"
-                    value={editCustomData.technicalSkills.join(', ')}
+                    value={(editCustomData.technicalSkills ?? []).join(', ')}
                     onChange={(e) =>
                       setEditCustomData({
                         ...editCustomData,

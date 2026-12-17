@@ -248,7 +248,7 @@ export async function extractTextFromResumeBuffer(
       const res = await fetch(`${pythonUrl.replace(/\/$/, '')}/extract`, {
         method: 'POST',
         body: form,
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(2500),
       });
       if (res.ok) {
         const data = (await res.json()) as { text?: string };
@@ -341,7 +341,11 @@ export async function generateResumePdfBuffer(data: ParsedResumeData, title?: st
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
 
-    doc.font('Helvetica-Bold').fontSize(20).fillColor('#0F172A').text(data.fullName || title || 'Candidate Resume');
+    const displayName =
+      data.fullName && !/^page\s+\d+$/i.test(data.fullName.trim())
+        ? data.fullName.trim()
+        : title || 'Candidate Resume';
+    doc.font('Helvetica-Bold').fontSize(20).fillColor('#0F172A').text(displayName);
     const contactLine = [data.email, data.phone, data.location].filter(Boolean).join('  |  ');
     if (contactLine) {
       doc.moveDown(0.25).font('Helvetica').fontSize(10).fillColor('#475569').text(contactLine);
@@ -355,12 +359,12 @@ export async function generateResumePdfBuffer(data: ParsedResumeData, title?: st
     };
 
     if (data.careerSummary) {
-      addSectionHeading('Career Summary');
+      addSectionHeading('Professional Summary');
       doc.font('Helvetica').fontSize(10).fillColor('#1E293B').text(data.careerSummary, { lineGap: 2 });
     }
 
     if (data.technicalSkills.length || data.softSkills.length) {
-      addSectionHeading('Skills');
+      addSectionHeading('Technical Skills');
       if (data.technicalSkills.length) {
         doc.font('Helvetica-Bold').fontSize(9.5).text('Technical: ', { continued: true });
         doc.font('Helvetica').text(data.technicalSkills.join(', '));
@@ -374,13 +378,15 @@ export async function generateResumePdfBuffer(data: ParsedResumeData, title?: st
     if (data.workExperience.length) {
       addSectionHeading('Professional Experience');
       for (const exp of data.workExperience) {
-        doc.font('Helvetica-Bold').fontSize(10.5).fillColor('#0F172A').text(`${exp.title} — ${exp.company}`);
-        doc
-          .font('Helvetica')
-          .fontSize(9)
-          .fillColor('#64748B')
-          .text(`${exp.startDate} – ${exp.endDate}${exp.location ? ` · ${exp.location}` : ''}`);
-        for (const h of exp.highlights) {
+        const headingText = [exp.title, exp.company].filter(Boolean).join(' | ');
+        doc.font('Helvetica-Bold').fontSize(10.5).fillColor('#0F172A').text(headingText);
+        const dateRange = [exp.startDate, exp.endDate].filter(Boolean).join(' – ');
+        const metaLine = [dateRange, exp.location].filter(Boolean).join(' · ');
+        if (metaLine) {
+          doc.font('Helvetica').fontSize(9).fillColor('#64748B').text(metaLine);
+        }
+        for (const h of exp.highlights ?? []) {
+          if (!h.trim()) continue;
           doc.font('Helvetica').fontSize(9.5).fillColor('#1E293B').text(`• ${h}`, { indent: 10, lineGap: 1 });
         }
         doc.moveDown(0.4);
@@ -391,10 +397,12 @@ export async function generateResumePdfBuffer(data: ParsedResumeData, title?: st
       addSectionHeading('Projects');
       for (const proj of data.projects) {
         doc.font('Helvetica-Bold').fontSize(10).fillColor('#0F172A').text(proj.name);
-        if (proj.technologies.length) {
-          doc.font('Helvetica').fontSize(8.5).fillColor('#475569').text(`Tech: ${proj.technologies.join(', ')}`);
+        if ((proj.technologies ?? []).length) {
+          doc.font('Helvetica').fontSize(8.5).fillColor('#475569').text(`Technologies: ${proj.technologies.join(', ')}`);
         }
-        doc.font('Helvetica').fontSize(9.5).fillColor('#1E293B').text(proj.description, { lineGap: 1 });
+        if (proj.description) {
+          doc.font('Helvetica').fontSize(9.5).fillColor('#1E293B').text(proj.description, { lineGap: 1 });
+        }
         doc.moveDown(0.35);
       }
     }
@@ -402,16 +410,13 @@ export async function generateResumePdfBuffer(data: ParsedResumeData, title?: st
     if (data.education.length) {
       addSectionHeading('Education');
       for (const edu of data.education) {
-        doc
-          .font('Helvetica-Bold')
-          .fontSize(10)
-          .fillColor('#0F172A')
-          .text(`${edu.degree}${edu.fieldOfStudy ? ` in ${edu.fieldOfStudy}` : ''}`);
-        doc
-          .font('Helvetica')
-          .fontSize(9)
-          .fillColor('#475569')
-          .text(`${edu.institution} (${edu.startYear} – ${edu.endYear})${edu.grade ? ` · ${edu.grade}` : ''}`);
+        const degreeTitle = `${edu.degree}${edu.fieldOfStudy && !edu.degree.toLowerCase().includes(edu.fieldOfStudy.toLowerCase()) ? ` in ${edu.fieldOfStudy}` : ''}`;
+        doc.font('Helvetica-Bold').fontSize(10).fillColor('#0F172A').text(degreeTitle);
+        const years = [edu.startYear, edu.endYear].filter(Boolean).join(' – ');
+        const eduMeta = [edu.institution, years, edu.grade].filter(Boolean).join(' · ');
+        if (eduMeta) {
+          doc.font('Helvetica').fontSize(9).fillColor('#475569').text(eduMeta);
+        }
         doc.moveDown(0.3);
       }
     }
@@ -428,10 +433,14 @@ export async function generateResumePdfBuffer(data: ParsedResumeData, title?: st
 }
 
 export async function generateResumeDocxBuffer(data: ParsedResumeData, title?: string): Promise<Buffer> {
+  const displayName =
+    data.fullName && !/^page\s+\d+$/i.test(data.fullName.trim())
+      ? data.fullName.trim()
+      : title || 'Candidate Resume';
   const children: Paragraph[] = [
     new Paragraph({
       heading: HeadingLevel.TITLE,
-      children: [new TextRun({ text: data.fullName || title || 'Candidate Resume', bold: true, size: 32 })],
+      children: [new TextRun({ text: displayName, bold: true, size: 32 })],
     }),
     new Paragraph({
       children: [
@@ -455,12 +464,12 @@ export async function generateResumeDocxBuffer(data: ParsedResumeData, title?: s
   };
 
   if (data.careerSummary) {
-    pushHeading('Career Summary');
+    pushHeading('Professional Summary');
     children.push(new Paragraph({ children: [new TextRun({ text: data.careerSummary, size: 20 })] }));
   }
 
   if (data.technicalSkills.length || data.softSkills.length) {
-    pushHeading('Skills');
+    pushHeading('Technical Skills');
     if (data.technicalSkills.length) {
       children.push(
         new Paragraph({
@@ -484,18 +493,20 @@ export async function generateResumeDocxBuffer(data: ParsedResumeData, title?: s
   }
 
   if (data.workExperience.length) {
-    pushHeading('Work Experience');
+    pushHeading('Professional Experience');
     for (const exp of data.workExperience) {
+      const dateRange = [exp.startDate, exp.endDate].filter(Boolean).join(' – ');
       children.push(
         new Paragraph({
           spacing: { before: 120 },
           children: [
-            new TextRun({ text: `${exp.title} — ${exp.company}`, bold: true, size: 21 }),
-            new TextRun({ text: ` (${exp.startDate} – ${exp.endDate})`, size: 19, color: '64748B' }),
+            new TextRun({ text: [exp.title, exp.company].filter(Boolean).join(' | '), bold: true, size: 21 }),
+            ...(dateRange ? [new TextRun({ text: ` (${dateRange})`, size: 19, color: '64748B' })] : []),
           ],
         }),
       );
-      for (const h of exp.highlights) {
+      for (const h of exp.highlights ?? []) {
+        if (!h.trim()) continue;
         children.push(new Paragraph({ bullet: { level: 0 }, children: [new TextRun({ text: h, size: 20 })] }));
       }
     }
@@ -509,8 +520,8 @@ export async function generateResumeDocxBuffer(data: ParsedResumeData, title?: s
           spacing: { before: 100 },
           children: [
             new TextRun({ text: proj.name, bold: true, size: 20 }),
-            proj.technologies.length
-              ? new TextRun({ text: ` [${proj.technologies.join(', ')}]`, size: 18, color: '475569' })
+            (proj.technologies ?? []).length
+              ? new TextRun({ text: ` [Technologies: ${proj.technologies.join(', ')}]`, size: 18, color: '475569' })
               : new TextRun(''),
           ],
         }),
@@ -522,11 +533,14 @@ export async function generateResumeDocxBuffer(data: ParsedResumeData, title?: s
   if (data.education.length) {
     pushHeading('Education');
     for (const edu of data.education) {
+      const degreeTitle = `${edu.degree}${edu.fieldOfStudy && !edu.degree.toLowerCase().includes(edu.fieldOfStudy.toLowerCase()) ? ` in ${edu.fieldOfStudy}` : ''}`;
+      const years = [edu.startYear, edu.endYear].filter(Boolean).join('–');
+      const details = [edu.institution, years ? `(${years})` : '', edu.grade].filter(Boolean).join(' ');
       children.push(
         new Paragraph({
           children: [
             new TextRun({
-              text: `${edu.degree}${edu.fieldOfStudy ? ` in ${edu.fieldOfStudy}` : ''} — ${edu.institution} (${edu.startYear}–${edu.endYear})`,
+              text: [degreeTitle, details].filter(Boolean).join(' — '),
               size: 20,
             }),
           ],

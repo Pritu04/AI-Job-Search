@@ -3,7 +3,16 @@ import express from 'express';
 import { z } from 'zod';
 import { getDb, parseJsonSafe, toBool } from '../db/database.ts';
 import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
-import { AiConfigError, customizeResumeForJob, generateCoverLetterAI } from '../services/aiService.ts';
+import { customizeResumeForJob, generateCoverLetterAI } from '../services/aiService.ts';
+import {
+  auditResumeAtsBreakdown,
+  customizeResumeDeterministic,
+  generateCoverLetterDeterministic,
+  normalizeDiffSummary,
+  normalizeParsedResumeData,
+  renderParsedResumePlainText,
+  repairParsedResumeWithRawText,
+} from '../services/resumeOptimizerService.ts';
 import {
   generateCoverLetterDocxBuffer,
   generateCoverLetterPdfBuffer,
@@ -104,13 +113,17 @@ router.get('/versions', requireAuth, async (req: AuthRequest, res) => {
       jobTitle: String(r.job_title),
       companyName: String(r.company_name),
       versionName: String(r.version_name),
-      customizedData: parseJsonSafe<ParsedResumeData>(r.customized_data, {} as ParsedResumeData),
-      diffSummary: parseJsonSafe<CustomizedResumeVersion['diffSummary']>(r.diff_summary, {
-        reorderedProjects: [],
-        optimizedBulletPoints: [],
-        highlightedMatchedSkills: [],
-        atsKeywordNotes: [],
-      }),
+      customizedData: normalizeParsedResumeData(
+        parseJsonSafe<ParsedResumeData>(r.customized_data, {} as ParsedResumeData),
+      ),
+      diffSummary: normalizeDiffSummary(
+        parseJsonSafe<CustomizedResumeVersion['diffSummary']>(r.diff_summary, {
+          reorderedProjects: [],
+          optimizedBulletPoints: [],
+          highlightedMatchedSkills: [],
+          atsKeywordNotes: [],
+        }),
+      ),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     }));
@@ -153,9 +166,41 @@ router.post('/customize', requireAuth, async (req: AuthRequest, res) => {
     }
 
     const resume = mapResumeRow(rRow);
+    const repairedResume: ResumeRecord = {
+      ...resume,
+      parsedData: repairParsedResumeWithRawText(resume.parsedData, resume.rawText),
+    };
     const job = mapJobRow(jRow);
 
-    const { customizedData, diffSummary } = await customizeResumeForJob({ resume, job, userId });
+    let optimized: {
+      customizedData: ParsedResumeData;
+      diffSummary: CustomizedResumeVersion['diffSummary'];
+    };
+    try {
+      optimized = await customizeResumeForJob({ resume: repairedResume, job, userId });
+    } catch (aiErr) {
+      console.warn(
+        '[Studio] AI customize fallback activated:',
+        aiErr instanceof Error ? aiErr.message : aiErr,
+      );
+      optimized = customizeResumeDeterministic({ resume: repairedResume, job });
+    }
+
+    const customizedData = repairParsedResumeWithRawText(
+      normalizeParsedResumeData(optimized.customizedData, repairedResume.parsedData),
+      null,
+    );
+    const atsAudit = auditResumeAtsBreakdown(
+      customizedData,
+      renderParsedResumePlainText(customizedData),
+    );
+    const diffSummary = normalizeDiffSummary({
+      ...optimized.diffSummary,
+      atsKeywordNotes: [
+        ...(optimized.diffSummary?.atsKeywordNotes ?? []),
+        `Verified ATS Compatibility Score: ${atsAudit.overallAtsScore}%`,
+      ],
+    });
     const now = new Date().toISOString();
     const versionId = crypto.randomUUID();
     const versionName = `${job.title} — ${job.company}`;
@@ -196,11 +241,6 @@ router.post('/customize', requireAuth, async (req: AuthRequest, res) => {
       },
     });
   } catch (error) {
-    if (error instanceof AiConfigError) {
-      console.warn('[Studio] customize skipped:', error.message);
-      res.status(503).json({ error: error.message });
-      return;
-    }
     console.error('[Studio] customize error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Resume optimization failed' });
   }
@@ -346,15 +386,32 @@ router.post('/cover-letters/generate', requireAuth, async (req: AuthRequest, res
     }
 
     const resume = mapResumeRow(rRow);
-    const { content } = await generateCoverLetterAI({
-      resume,
-      customizedData,
-      jobDescription: parsed.data.jobDescription,
-      companyName: parsed.data.companyName,
-      jobTitle: parsed.data.jobTitle,
-      tone: parsed.data.tone,
-      userId,
-    });
+    let content = '';
+    try {
+      const aiRes = await generateCoverLetterAI({
+        resume,
+        customizedData,
+        jobDescription: parsed.data.jobDescription,
+        companyName: parsed.data.companyName,
+        jobTitle: parsed.data.jobTitle,
+        tone: parsed.data.tone,
+        userId,
+      });
+      content = aiRes.content;
+    } catch (aiErr) {
+      console.warn(
+        '[Studio] cover letter AI fallback activated:',
+        aiErr instanceof Error ? aiErr.message : aiErr,
+      );
+      content = generateCoverLetterDeterministic({
+        resume,
+        customizedData,
+        jobDescription: parsed.data.jobDescription,
+        companyName: parsed.data.companyName,
+        jobTitle: parsed.data.jobTitle,
+        tone: parsed.data.tone,
+      });
+    }
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -392,11 +449,6 @@ router.post('/cover-letters/generate', requireAuth, async (req: AuthRequest, res
       },
     });
   } catch (error) {
-    if (error instanceof AiConfigError) {
-      console.warn('[Studio] cover letter generate skipped:', error.message);
-      res.status(503).json({ error: error.message });
-      return;
-    }
     console.error('[Studio] cover letter generate error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to generate cover letter' });
   }

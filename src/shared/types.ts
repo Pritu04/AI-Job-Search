@@ -176,7 +176,15 @@ export interface CustomizedResumeVersion {
 export interface JobSourceRecord {
   id: string;
   name: string;
-  connectorType: 'JOBICY_INDIA' | 'REMOTIVE' | 'HIMALAYAS' | 'ADZUNA_IN' | 'JOOBLE_IN' | 'RSS_FEED';
+  connectorType:
+    | 'NAUKRI_IN'
+    | 'LINKEDIN_IN'
+    | 'JOBICY_INDIA'
+    | 'REMOTIVE'
+    | 'HIMALAYAS'
+    | 'ADZUNA_IN'
+    | 'JOOBLE_IN'
+    | 'RSS_FEED';
   baseUrl: string;
   isEnabled: boolean;
   scheduleCron: string;

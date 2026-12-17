@@ -176,13 +176,24 @@ export const ResumeManagerView: React.FC<ResumeManagerViewProps> = ({
     if (!selectedResume) return;
     setAnalyzing(true);
     try {
-      const res = await apiFetch<{ aiAnalysis: ResumeRecord['aiAnalysis'] }>(
-        `/api/resumes/${selectedResume.id}/analyze`,
-        { method: 'POST' },
-      );
+      const res = await apiFetch<{
+        aiAnalysis: ResumeRecord['aiAnalysis'];
+        parsedData?: ParsedResumeData;
+      }>(`/api/resumes/${selectedResume.id}/analyze`, { method: 'POST' });
       setResumes((prev) =>
-        prev.map((r) => (r.id === selectedResume.id ? { ...r, aiAnalysis: res.aiAnalysis } : r)),
+        prev.map((r) =>
+          r.id === selectedResume.id
+            ? {
+                ...r,
+                aiAnalysis: res.aiAnalysis,
+                parsedData: res.parsedData ?? r.parsedData,
+              }
+            : r,
+        ),
       );
+      if (res.parsedData) {
+        setEditData(res.parsedData);
+      }
       onNotify('success', 'ATS compatibility audit refreshed');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'AI analysis failed');
@@ -658,10 +669,10 @@ export const ResumeManagerView: React.FC<ResumeManagerViewProps> = ({
 
                           <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs">
                             <p className="font-semibold text-slate-800">
-                              Improvements Applied ({atsUpgrade.appliedImprovements.length})
+                              Improvements Applied ({(atsUpgrade.appliedImprovements ?? []).length})
                             </p>
                             <ul className="mt-1.5 space-y-1 text-slate-600">
-                              {atsUpgrade.appliedImprovements.map((imp, idx) => (
+                              {(atsUpgrade.appliedImprovements ?? []).map((imp, idx) => (
                                 <li key={idx} className="flex items-start gap-1.5">
                                   <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
                                   <span>{imp}</span>
@@ -670,12 +681,12 @@ export const ResumeManagerView: React.FC<ResumeManagerViewProps> = ({
                             </ul>
                           </div>
 
-                          {atsUpgrade.diffSummary.optimizedBulletPoints.length > 0 && (
+                          {(atsUpgrade.diffSummary?.optimizedBulletPoints ?? []).length > 0 && (
                             <div className="space-y-2">
                               <p className="text-xs font-semibold text-slate-800">
                                 Bullet Upgrades (Previous vs ATS-Friendly)
                               </p>
-                              {atsUpgrade.diffSummary.optimizedBulletPoints.slice(0, 3).map((b, i) => (
+                              {(atsUpgrade.diffSummary?.optimizedBulletPoints ?? []).slice(0, 3).map((b, i) => (
                                 <div
                                   key={i}
                                   className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-white p-3 text-xs md:grid-cols-2"
@@ -780,7 +791,7 @@ export const ResumeManagerView: React.FC<ResumeManagerViewProps> = ({
                     </label>
                     <input
                       type="text"
-                      value={editData.technicalSkills.join(', ')}
+                      value={(editData.technicalSkills ?? []).join(', ')}
                       onChange={(e) =>
                         setEditData({
                           ...editData,
@@ -799,7 +810,7 @@ export const ResumeManagerView: React.FC<ResumeManagerViewProps> = ({
                     </label>
                     <input
                       type="text"
-                      value={editData.softSkills.join(', ')}
+                      value={(editData.softSkills ?? []).join(', ')}
                       onChange={(e) =>
                         setEditData({
                           ...editData,
@@ -818,7 +829,7 @@ export const ResumeManagerView: React.FC<ResumeManagerViewProps> = ({
                     </label>
                     <input
                       type="text"
-                      value={editData.certifications.join(', ')}
+                      value={(editData.certifications ?? []).join(', ')}
                       onChange={(e) =>
                         setEditData({
                           ...editData,
@@ -837,31 +848,31 @@ export const ResumeManagerView: React.FC<ResumeManagerViewProps> = ({
                 <div className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-4 sm:grid-cols-2 text-xs">
                   <div>
                     <p className="font-semibold text-slate-800">
-                      Work Experience ({editData.workExperience.length})
+                      Work Experience ({(editData.workExperience ?? []).length})
                     </p>
                     <ul className="mt-2 space-y-2 text-slate-600">
-                      {editData.workExperience.map((exp, idx) => (
+                      {(editData.workExperience ?? []).map((exp, idx) => (
                         <li key={idx}>
                           <span className="font-semibold text-slate-800">{exp.title}</span> at{' '}
                           {exp.company} ({exp.startDate} – {exp.endDate})
                         </li>
                       ))}
-                      {editData.workExperience.length === 0 && <li>None extracted</li>}
+                      {(editData.workExperience ?? []).length === 0 && <li>None extracted</li>}
                     </ul>
                   </div>
                   <div>
                     <p className="font-semibold text-slate-800">
-                      Education ({editData.education.length}) &amp; Projects (
-                      {editData.projects.length})
+                      Education ({(editData.education ?? []).length}) &amp; Projects (
+                      {(editData.projects ?? []).length})
                     </p>
                     <ul className="mt-2 space-y-2 text-slate-600">
-                      {editData.education.map((edu, idx) => (
+                      {(editData.education ?? []).map((edu, idx) => (
                         <li key={idx}>
                           <span className="font-semibold text-slate-800">{edu.degree}</span> —{' '}
                           {edu.institution} ({edu.endYear})
                         </li>
                       ))}
-                      {editData.projects.map((p, idx) => (
+                      {(editData.projects ?? []).map((p, idx) => (
                         <li key={`p-${idx}`}>
                           Project: <span className="font-semibold text-slate-800">{p.name}</span>
                         </li>
