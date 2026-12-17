@@ -1,5 +1,9 @@
 import { Queue } from 'bullmq';
 import IORedis from 'ioredis';
+import {
+  runAllEnabledJobCollectors,
+  runJobCollectionForSource,
+} from '../services/jobCollectorService.ts';
 
 let jobQueue: Queue | null = null;
 
@@ -17,7 +21,14 @@ export function getJobCollectionQueue(): Queue | null {
 
 export async function enqueueJobCollection(sourceId?: string): Promise<boolean> {
   const q = getJobCollectionQueue();
-  if (!q) return false;
+  if (!q) {
+    if (sourceId) {
+      await runJobCollectionForSource(sourceId);
+    } else {
+      await runAllEnabledJobCollectors();
+    }
+    return true;
+  }
   await q.add(
     'collect-india-jobs',
     { sourceId: sourceId ?? null, triggeredAt: new Date().toISOString() },
